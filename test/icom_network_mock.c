@@ -334,7 +334,7 @@ static void mock_reply_login(struct mock_server *m, struct sockaddr_in *from,
                                      MOCK_SERVER_ID, cli);
     icom_network_put_be16(lr + 0x1a, 0x1234);
     icom_network_put_be32(lr + 0x1c, 0x9999); /* token */
-    icom_network_put_le32(lr + 0x30, 0);      /* error=ok */
+    icom_network_put_le32(lr + 0x30, m->login_error);
     memcpy(lr + 0x40, "FTTH", 4);
     mock_ctrl_send(m, from, from_length, lr, sizeof(lr),
                    m->drop_login_replies > 0);

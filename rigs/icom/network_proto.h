@@ -97,6 +97,9 @@
 #define ICOM_NETWORK_LOGIN_RESP_OFF_ERROR         0x30 /* le32, 0 = accepted */
 #define ICOM_NETWORK_LOGIN_RESP_OFF_CONNECTION    0x40 /* 16 bytes, NUL-padded */
 
+/* Wire bytes ff ff ff fe, in the login parser's little-endian representation. */
+#define ICOM_NETWORK_LOGIN_ERROR_CREDENTIALS 0xfeffffffu
+
 /* Values of the 16-bit "type" field at offset 0x04.
  * For small (0x10) control packets the field carries the control opcode;
  * data packets use 0x0000, retransmit 0x0001, ping 0x0007. */

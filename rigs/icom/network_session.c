@@ -2630,11 +2630,18 @@ static int icom_network_session_stage_login(struct icom_network_session *s)
     int parsed = icom_network_packet_parse_login_response(rbuf, response_length,
                  &lr);
 
-    if (parsed != RIG_OK || lr.error != 0)
+    if (parsed != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: malformed login response\n", __func__);
+        return -RIG_EPROTO;
+    }
+
+    if (lr.error != 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: login rejected, error=0x%08x\n",
                   __func__, (unsigned)lr.error);
-        return -RIG_ESECURITY;
+        return lr.error == ICOM_NETWORK_LOGIN_ERROR_CREDENTIALS
+               ? -RIG_ESECURITY : -RIG_ERJCTED;
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: login OK, conn='%s'\n",
