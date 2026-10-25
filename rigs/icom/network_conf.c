@@ -95,6 +95,25 @@ static int value_to_index(const void *table, int is_byte, size_t n, int val)
     return 0;
 }
 
+/* A fixed wire frame needs an eligible interval before its delivery deadline.
+ * Check both the final bootstrap frame and the steady-state delivery margin.
+ * This rejects impossible schedules, not configurations lacking timing slack. */
+int icom_network_check_tx_geometry(int lead_ms, int frame_ms)
+{
+    if (!lead_ms) { return RIG_OK; }
+    if (frame_ms <= 0) { frame_ms = 20; }
+    int bootstrap_excess = ((lead_ms + frame_ms - 1) / frame_ms)
+                           * frame_ms - lead_ms;
+    if (frame_ms + 20 >= lead_ms || bootstrap_excess >= 40)
+    {
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: net_tx_frame_ms=%d cannot meet net_tx_lead_ms=%d "
+                  "bootstrap/delivery deadlines\n", __func__, frame_ms, lead_ms);
+        return -RIG_ECONF;
+    }
+    return RIG_OK;
+}
+
 const struct confparams icom_network_config_params[] =
 {
     {
@@ -171,6 +190,13 @@ const struct confparams icom_network_config_params[] =
         "Transmit audio jitter-buffer length in milliseconds",
         ICOM_NETWORK_STR(ICOM_NETWORK_DEFAULT_LATENCY_MS),
         RIG_CONF_NUMERIC, {.n = {10, 1000, 10}}
+    },
+    {
+        TOK_NET_TX_LEAD_MS, "net_tx_lead_ms", "Experimental TX sender lead (ms)",
+        "0 keeps legacy pacing; 100 or 200 enables bounded burst and replenishment. "
+        "Latched at TX stream open; incompatible wire-frame durations are rejected. "
+        "Does not measure radio FIFO occupancy", "0",
+        RIG_CONF_NUMERIC, {.n = {0, 200, 100}}
     },
     {
         TOK_NET_TX_ENABLE, "net_tx_enable", "Enable TX audio",
@@ -252,6 +278,14 @@ int icom_network_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         }
 
         strncpy(priv->net_password, val, sizeof(priv->net_password) - 1);
+        return RIG_OK;
+
+    case TOK_NET_TX_LEAD_MS:
+        if (strcmp(val, "0") && strcmp(val, "100") && strcmp(val, "200"))
+        { return -RIG_EINVAL; }
+        if (icom_network_check_tx_geometry(atoi(val), priv->net_tx_frame_ms) != RIG_OK)
+        { return -RIG_ECONF; }
+        priv->net_tx_lead_ms = atoi(val);
         return RIG_OK;
 
     case TOK_NET_CONTROL_PORT:
@@ -420,6 +454,8 @@ int icom_network_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
+        if (icom_network_check_tx_geometry(priv->net_tx_lead_ms, frame_ms) != RIG_OK)
+        { return -RIG_ECONF; }
         priv->net_tx_frame_ms = frame_ms;
         return RIG_OK;
     }
@@ -435,6 +471,10 @@ int icom_network_get_conf(RIG *rig, hamlib_token_t token, char *val)
 
     switch (token)
     {
+    case TOK_NET_TX_LEAD_MS:
+        sprintf(val, "%d", priv->net_tx_lead_ms);
+        return RIG_OK;
+
     case TOK_NET_USERNAME:
         strcpy(val, priv->net_username);
         return RIG_OK;

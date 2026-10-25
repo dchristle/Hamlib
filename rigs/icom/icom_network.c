@@ -45,6 +45,7 @@
 #include "stream_anchor.h"
 #include "stream_proto.h"
 #include "stream_time.h"
+#include "stream_tx_lead.h"
 
 /* The radio frames its own audio in 20 ms chunks for every codec; TX uses the
  * same duration by default (net_tx_frame_ms overrides). */
@@ -277,6 +278,7 @@ struct icom_network_stream_state
     HAMLIB_ATOMIC uint64_t tx_retired_bytes;
     unsigned tx_send_errors;  /* failed wire sends; first one is logged */
     int64_t tx_drop_since_ms;
+    struct stream_tx_lead tx_lead;
     int thread_started;
     enum icom_network_audio_user audio_user;
     unsigned generation;     /* the session connection this stream runs on */
@@ -611,7 +613,7 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
     while (got < frame_bytes && !icom_network_tx_stopped(st))
     {
         size_t n = stream_ringbuf_read(&stream->ringbuf, st->pcm_buffer + got,
-                                       frame_bytes - got, 100);
+                                       frame_bytes - got, st->tx_lead.lead_ms && got ? 1 : 100);
 
         if (n == 0) { break; }   /* underrun: no data within the timeout */
 
@@ -622,7 +624,7 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
      * producer did not stall, the loop was told to stop. Padding and warning
      * about it would report a fault on every clean close. */
     if (icom_network_tx_stopped(st)) { return 0; }
-    if (got == 0 || got >= frame_bytes) { return got; }
+    if (st->tx_lead.lead_ms || got == 0 || got >= frame_bytes) { return got; }
 
     rig_debug(RIG_DEBUG_WARN,
               "%s: TX underrun, padded %zu of %zu bytes with silence\n",
@@ -663,6 +665,27 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
     return enc_bytes;
 }
 
+static int icom_network_tx_lead_ready(struct icom_network_stream_state *st,
+                                      size_t input_bytes)
+{
+    while (!icom_network_tx_stopped(st))
+    {
+        int64_t wait = stream_tx_lead_wait(&st->tx_lead, icom_network_now_ms(),
+                         st->wire_rate, input_bytes / st->native_frame_bytes);
+        if (wait < 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: TX sender lead exhausted at frame %llu\n",
+                      __func__, (unsigned long long)st->tx_lead.frames);
+            stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            return -RIG_ETIMEOUT;
+        }
+        if (!wait) { return RIG_OK; }
+        struct timespec pause = {0, 1000000};
+        nanosleep(&pause, NULL);
+    }
+    return -RIG_ENAVAIL;
+}
+
 /* Send one wire frame as max-payload packets (a 1920-byte LPCM16 frame travels
  * as 1364 + 556). */
 static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
@@ -680,6 +703,10 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
             chunk = ICOM_NETWORK_AUDIO_MAX_PAYLOAD;
         }
 
+        if (st->tx_lead.lead_ms
+                && icom_network_tx_lead_ready(st, input_bytes) != RIG_OK)
+        { return -RIG_EIO; }
+
         /* Serialize packet admission with close marking the ring terminal. */
         pthread_mutex_lock(&st->stream->ringbuf.lock);
         if (!st->running || st->stream->ringbuf.closing
@@ -691,6 +718,16 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
         int sent = icom_network_audio_send(st->sess, st->generation,
                                            wire + off, chunk);
         pthread_mutex_unlock(&st->stream->ringbuf.lock);
+        /* Completion can be delayed by host scheduling inside the send call.
+         * It is a sender service deadline, not a measured radio arrival time. */
+        if (sent >= 0 && st->tx_lead.lead_ms
+                && stream_tx_lead_wait(&st->tx_lead, icom_network_now_ms(),
+                     st->wire_rate, input_bytes / st->native_frame_bytes) < 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: TX sender lead expired during send\n", __func__);
+            stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            return -RIG_EIO;
+        }
         if (sent < 0)
         {
             /* Logged once: this runs per wire frame, so a persistent fault
@@ -758,11 +795,17 @@ static void *icom_network_tx_thread(void *arg)
 
         if (got == 0) { continue; }  /* nothing produced; the ping keeps it up */
 
-        enc_bytes = icom_network_tx_encode(st, frame_bytes, &wire);
+        enc_bytes = icom_network_tx_encode(st,
+                         st->tx_lead.lead_ms ? got : frame_bytes, &wire);
 
         if (enc_bytes > 0)
         {
             int sent = icom_network_tx_send_fragments(st, wire, enc_bytes, got);
+            if (sent != RIG_OK && st->tx_lead.lead_ms)
+            {
+                stream_mark_failed(st->stream, RIG_COMM_REASON_SOCKET_ERROR);
+                break;
+            }
             if (sent != RIG_OK && sent != -RIG_ETIMEOUT) { break; }
             if (sent == RIG_OK) { st->tx_drop_since_ms = 0; }
             else
@@ -781,6 +824,7 @@ static void *icom_network_tx_thread(void *arg)
                 }
             }
             st->tx_retired_bytes += got;
+            st->tx_lead.frames += got / st->native_frame_bytes;
         }
         else
         {
@@ -986,6 +1030,11 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
         return ret;
     }
 
+    if (!stream_type_is_rx(stream->type)
+            && icom_network_check_tx_geometry(priv->net_tx_lead_ms,
+                                              priv->net_tx_frame_ms) != RIG_OK)
+    { return -RIG_ECONF; }
+
     st = calloc(1, sizeof(*st));
 
     if (st == NULL)
@@ -996,6 +1045,7 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     st->rig = rig;
     st->stream = stream;
     st->sess = sess;
+    st->tx_lead.lead_ms = priv->net_tx_lead_ms;
 
     ret = icom_network_stream_setup(rig, stream, st);
 
@@ -1003,6 +1053,13 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     {
         icom_network_stream_state_free(st);
         return ret;
+    }
+
+    if (!stream_type_is_rx(stream->type) && st->tx_lead.lead_ms
+            && !st->passthrough)
+    {
+        icom_network_stream_state_free(st);
+        return -RIG_ECONF;
     }
 
     /* Join the session's audio flow, starting it if this is the first stream.

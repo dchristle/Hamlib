@@ -45,6 +45,7 @@
 #include "icom.h"
 #include "icom_defs.h"
 #include "stream.h"
+#include "stream_tx_lead.h"
 #include "cache.h"
 #include "network_session.h"
 #include "network_utils.h"
@@ -244,6 +245,19 @@ void test_stream_open_rejects_bad_config(void)
     TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
                            RIG_STREAM_FORMAT_PCM_S16, 48000, 8,
                            &stream) != RIG_OK);
+
+    /* Defend stream open even if configuration bypasses the public setters. */
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    priv->net_tx_lead_ms = 100;
+    priv->net_tx_frame_ms = 100;
+    TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                           RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                           &stream) == -RIG_ECONF);
+    priv->net_tx_frame_ms = 20;
+    TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                           RIG_STREAM_FORMAT_PCM_S16, 48000, 1,
+                           &stream) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
 
     /* the rig stays usable afterwards */
     TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
@@ -1469,12 +1483,15 @@ void test_second_rx_stream_refused(void)
 }
 
 
-void test_tx_reopen_discards_replay_history(void)
+static void check_tx_reopen_discards_replay_history(int lead_ms)
 {
     struct mock_server mock;
     mock_start(&mock);
     RIG *rig = open_against_mock(&mock, NULL);
     TEST_ASSERT(rig != NULL);
+    char lead[16];
+    snprintf(lead, sizeof(lead), "%d", lead_ms);
+    TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, lead) == RIG_OK);
     rig_stream_t *rx = NULL, *tx = NULL;
     TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
                             RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &rx) == RIG_OK);
@@ -1503,6 +1520,13 @@ void test_tx_reopen_discards_replay_history(void)
     rig_close(rig);
     rig_cleanup(rig);
     mock_stop(&mock);
+}
+
+void test_tx_reopen_discards_replay_history(void)
+{
+    check_tx_reopen_discards_replay_history(0);
+    check_tx_reopen_discards_replay_history(100);
+    check_tx_reopen_discards_replay_history(200);
 }
 
 struct tx_close_context
@@ -1798,8 +1822,80 @@ void test_tx_sustained_send_loss_fails_only_tx(void)
     mock_stop(&mock);
 }
 
+/* The same policy gates both native-rate backends; virtual time isolates
+ * deadline semantics from OS scheduling in the loopback protocol cases. */
+static void test_tx_lead_timeline(void)
+{
+    for (int lead = 100; lead <= 200; lead += 100)
+    for (unsigned rate = 12000; rate <= 48000; rate *= 4)
+    {
+        struct stream_tx_lead p = { .lead_ms = lead };
+        unsigned block = rate / 50;
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 0);
+        for (int n = 0; n < lead / 20; ++n)
+        {
+            TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 0);
+            p.frames += block;
+        }
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 20);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1058, rate, block) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 20, rate, block) == -1);
+        TEST_CHECK(p.epoch_ms == 1000);
+    }
+    struct stream_tx_lead short_first = { .lead_ms = 100 };
+    TEST_CHECK(stream_tx_lead_wait(&short_first, 500, 12000, 194) == 0);
+    short_first.frames += 194;
+    TEST_CHECK(stream_tx_lead_wait(&short_first, 539, 12000, 240) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&short_first, 540, 12000, 240) == -1);
+}
+
+static void test_tx_lead_tail_and_exhaustion(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL, *rx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &rx) == RIG_OK);
+    check_fresh_read(rig, rx, mock_audio);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    /* Changing the next stream's configuration cannot change this generation. */
+    TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "0") == RIG_OK);
+    int16_t pcm[4801];
+    for (int i = 0; i < 4801; ++i) { pcm[i] = (int16_t)i; }
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 100, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    wait_tx_bytes(&mock, sizeof(pcm));
+    usleep(150000);
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 1920, &written, 100, NULL) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == -RIG_EIO);
+    TEST_CHECK(mock.audio_tx_bytes == sizeof(pcm));
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    check_rx_after_tx_close(rig, rx, &mock);
+    reset_tx_capture(&mock);
+    TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "100") == RIG_OK);
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    for (int i = 0; i < 960; ++i) { pcm[i] = (int16_t)(12000 + i); }
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, 1920, &written, 100, NULL) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    wait_tx_bytes(&mock, 1920);
+    TEST_CHECK(!memcmp(mock.audio_tx_prefix, pcm, sizeof(mock.audio_tx_prefix)));
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_stream_close(rig, rx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
+    { "tx_lead_timeline", test_tx_lead_timeline },
+    { "tx_lead_tail_and_exhaustion", test_tx_lead_tail_and_exhaustion },
     { "tx_first_packet_loss_preserves_stream", test_tx_first_packet_loss_preserves_stream },
     { "tx_second_packet_loss_preserves_stream", test_tx_second_packet_loss_preserves_stream },
     { "tx_partial_frame_loss_excludes_padding", test_tx_partial_frame_loss_excludes_padding },
