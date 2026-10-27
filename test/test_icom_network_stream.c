@@ -1839,7 +1839,9 @@ static void test_tx_lead_timeline(void)
         }
         TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 20);
         TEST_CHECK(stream_tx_lead_wait(&p, 1058, rate, block) == 0);
-        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 20, rate, block) == -1);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 20, rate, block) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 1, rate, block) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead, rate, block) == -1);
         TEST_CHECK(p.epoch_ms == 1000);
     }
     struct stream_tx_lead short_first = { .lead_ms = 100 };

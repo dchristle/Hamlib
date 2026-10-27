@@ -15,8 +15,8 @@ struct stream_tx_lead
 };
 
 /* Return -1 for expired audio, 0 when eligible, or milliseconds until eligible.
- * The initial lead must arrive within 40 ms; subsequent frames keep 20 ms of
- * estimated transport margin. A delayed wake-up never resets the timeline. */
+ * The initial lead must arrive within 40 ms; later frames follow the
+ * estimated sender timeline. A delayed wake-up never resets it. */
 static inline int64_t stream_tx_lead_wait(struct stream_tx_lead *p,
         int64_t now_ms, uint32_t rate, uint64_t frames)
 {
@@ -32,7 +32,7 @@ static inline int64_t stream_tx_lead_wait(struct stream_tx_lead *p,
     int64_t end = (int64_t)(end_frames / rate) * 1000
                   + ((int64_t)(end_frames % rate) * 1000 + rate - 1) / rate;
     int64_t elapsed = now_ms - p->epoch_ms;
-    int64_t deadline = begin < p->lead_ms ? 40 : begin - 20;
+    int64_t deadline = begin < p->lead_ms ? 40 : begin;
     if (elapsed >= deadline) { return -1; }
     int64_t wait = end - p->lead_ms - elapsed;
     return wait > 0 ? wait : 0;
