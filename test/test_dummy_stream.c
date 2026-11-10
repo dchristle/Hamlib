@@ -2932,7 +2932,7 @@ void test_timed_tx_rechecks_target_after_wait(void)
     rig_stream_t *stream = NULL;
     TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
     rig_stream_config_free(cfg);
-    usleep(50000);
+    hl_usleep(50000);
     struct rig_stream_write_info info = { 0 };
     info.time_valid = 1;
     info.flags = RIG_STREAM_TIME_FLAG_SOB;
@@ -2943,13 +2943,13 @@ void test_timed_tx_rechecks_target_after_wait(void)
     size_t written;
     TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples), &written,
                                 0, &info) == RIG_OK);
-    usleep(100000);
+    hl_usleep(100000);
     TEST_CHECK(stream_ringbuf_available(&stream->ringbuf)
                == 480 * (size_t)stream->frame_bytes);
 
     for (int i = 0; i < 100 && stream_ringbuf_available(&stream->ringbuf); i++)
     {
-        usleep(10000);
+        hl_usleep(10000);
     }
 
     TEST_CHECK(stream_ringbuf_available(&stream->ringbuf) == 0);
@@ -2963,7 +2963,7 @@ void test_timed_tx_rechecks_target_after_wait(void)
 
     for (int i = 0; i < 100 && ptt != RIG_PTT_OFF; i++)
     {
-        usleep(10000);
+        hl_usleep(10000);
         rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
     }
 
@@ -2989,7 +2989,7 @@ void test_future_eob_waits_for_pending_conversion(void)
     rig_stream_config_free(cfg);
     TEST_ASSERT(stream->conv != NULL);
     TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
-    usleep(150000);
+    hl_usleep(150000);
     int8_t samples[64] = { 0 };
     size_t written;
     TEST_CHECK(rig_stream_write(rig, stream, samples, sizeof(samples), &written,
@@ -3002,7 +3002,7 @@ void test_future_eob_waits_for_pending_conversion(void)
                                 &info) == RIG_OK);
     rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON);
     TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
-    usleep(200000);
+    hl_usleep(200000);
     TEST_CHECK(stream_ringbuf_available(&stream->ringbuf) == 0);
     ptt_t ptt = RIG_PTT_OFF;
     rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
