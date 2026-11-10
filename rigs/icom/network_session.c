@@ -491,7 +491,7 @@ static int icom_network_session_send_raw_result(
         if (w == (ssize_t)length) { return RIG_OK; }
         retry = w < 0 && icom_network_session_error_is_transient(err);
         if (!retry) { break; }
-        icom_network_session_sleep_ms(1);
+        hl_usleep(1000);
     }
     while (icom_network_now_ms() < deadline);
 
