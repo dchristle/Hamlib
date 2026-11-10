@@ -230,6 +230,13 @@ void rig_stream_state_cleanup(struct rig_stream_state *state);
 int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
                             int count);
 
+/* Buffered PCM TX conversion and enqueue under the frontend lifetime guard.
+ * Backend hooks must check authority and metadata first; use timeout zero
+ * while holding a backend lock. */
+int stream_write_buffered(struct rig_stream *stream, const void *buffer,
+                           size_t buffer_size, size_t *bytes_written,
+                           int timeout_ms);
+
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring
  * buffer. Backends call this instead of stream_ringbuf_write() so a
