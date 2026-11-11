@@ -30,6 +30,9 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#ifndef __MINGW32__
+#include <fcntl.h>
+#endif
 
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -261,6 +264,15 @@ struct icom_network_session
     pthread_mutex_t audio_state_lock;
     int audio_rx_users;
     int audio_tx_users;
+    /* The audio gate serializes admission and cancellation, never waits. */
+    uint64_t tx_serial;
+    int tx_active, tx_retiring, tx_prepared, tx_waiters;
+    uint16_t tx_prepared_sequence;
+    int tx_wake_rx, tx_wake_tx;
+    int tx_suppress_wake;
+    const struct icom_network_audio_tx_test_io *tx_test_io;
+    void (*tx_wait_hook)(void *);
+    void *tx_wait_context;
 
     HAMLIB_ATOMIC int connected;
     HAMLIB_ATOMIC int stop;
@@ -301,6 +313,17 @@ static uint32_t icom_network_session_local_id(int fd)
 }
 
 /* Create a UDP socket connected to host:port. */
+static int icom_network_session_nonblocking(int fd)
+{
+#ifdef __MINGW32__
+    u_long enabled = 1;
+    return ioctlsocket(fd, FIONBIO, &enabled);
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
+
 static int icom_network_session_socket_open(struct icom_network_session_socket
         *s, const char *host, uint16_t port)
 {
@@ -363,6 +386,19 @@ static int icom_network_session_socket_open(struct icom_network_session_socket
                          sizeof(guard));
     }
 
+#ifndef __MINGW32__
+    if (s->role == ICOM_NETWORK_ROLE_AUDIO && fd >= FD_SETSIZE)
+    {
+        icom_network_session_close_fd(fd);
+        return -RIG_EIO;
+    }
+#endif
+    if (s->role == ICOM_NETWORK_ROLE_AUDIO
+            && icom_network_session_nonblocking(fd) != 0)
+    {
+        icom_network_session_close_fd(fd);
+        return -RIG_EIO;
+    }
     s->fd = fd;
     s->local_id = icom_network_session_local_id(fd);
     s->remote_id = 0;
@@ -449,7 +485,7 @@ static void icom_network_session_note_error(
  * failure is noted against the socket's health. */
 static int icom_network_session_send_raw_result(
     struct icom_network_session_socket *sock, const uint8_t *packet,
-    size_t length)
+    size_t length, uint64_t tx_serial)
 {
     int flags = 0;
 #ifdef MSG_DONTWAIT
@@ -461,8 +497,9 @@ static int icom_network_session_send_raw_result(
     int err = 0;
     int64_t deadline = icom_network_now_ms() + 10;
     int retry = 0;
-    int inject = icom_network_packet_classify(packet, length, sock->role)
-                 == ICOM_NETWORK_PACKET_KIND_AUDIO;
+    int audio_packet = sock->role == ICOM_NETWORK_ROLE_AUDIO
+        && icom_network_packet_classify(packet, length, sock->role) == ICOM_NETWORK_PACKET_KIND_AUDIO;
+    int inject = audio_packet;
     if (inject && sock->test_send_skip_packets > 0)
     {
         sock->test_send_skip_packets--;
@@ -477,6 +514,22 @@ static int icom_network_session_send_raw_result(
     {
         ssize_t w;
         if (retry && icom_network_now_ms() >= deadline) { break; }
+        if (audio_packet)
+        {
+            pthread_mutex_lock(&sock->lock);
+            if (sock->session->tx_retiring || sock->session->tx_active
+                    || tx_serial != sock->session->tx_serial
+                    || !sock->session->audio_active || !sock->session->audio_tx_users)
+            {
+                pthread_mutex_unlock(&sock->lock);
+                return -RIG_ENAVAIL;
+            }
+            if (retry && icom_network_now_ms() >= deadline)
+            {
+                pthread_mutex_unlock(&sock->lock);
+                break;
+            }
+        }
         if (inject && (one_packet || sock->test_send_failures > 0))
         {
             if (!one_packet) { sock->test_send_failures--; }
@@ -488,9 +541,12 @@ static int icom_network_session_send_raw_result(
             w = send(sock->fd, (const char *)packet, length, flags);
             err = w < 0 ? icom_network_session_socket_error() : 0;
         }
+        if (audio_packet) { pthread_mutex_unlock(&sock->lock); }
         if (w == (ssize_t)length) { return RIG_OK; }
         retry = w < 0 && icom_network_session_error_is_transient(err);
         if (!retry) { break; }
+        if (audio_packet && sock->session->tx_wait_hook)
+            { sock->session->tx_wait_hook(sock->session->tx_wait_context); }
         hl_usleep(1000);
     }
     while (icom_network_now_ms() < deadline);
@@ -502,11 +558,466 @@ static int icom_network_session_send_raw_result(
     return retry ? -RIG_ETIMEOUT : -RIG_EIO;
 }
 
+static int64_t icom_network_audio_tx_now(struct icom_network_session *s)
+{
+    const struct icom_network_audio_tx_test_io *io = s->tx_test_io;
+    return io && io->now ? io->now(io->context) : icom_network_now_ms();
+}
+
+static int icom_network_audio_tx_current(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token)
+{
+    return s->tx_active && !s->tx_retiring && token.serial == s->tx_serial
+           && token.connection == s->generation && s->audio_active
+           && !s->stop_reconnect && icom_network_session_is_valid(s);
+}
+
+static void icom_network_audio_tx_wake(struct icom_network_session *s)
+{
+    if (!s->tx_suppress_wake && s->tx_wake_tx >= 0)
+        { (void)send(s->tx_wake_tx, "x", 1, 0); }
+}
+
+static void icom_network_audio_tx_invalidate_locked(struct icom_network_session *s)
+{
+    size_t i;
+    s->tx_active = 0;
+    s->tx_prepared = 0;
+    if (++s->tx_serial == 0) { ++s->tx_serial; }
+    for (i = 0; i < ICOM_NETWORK_SEQBUF_MAX; ++i)
+    {
+        struct icom_network_txentry *entry = &s->audio.txbuf.e[i];
+        if (entry->valid && (entry->tx_serial
+                || icom_network_packet_classify(entry->data, entry->length,
+                    ICOM_NETWORK_ROLE_AUDIO) == ICOM_NETWORK_PACKET_KIND_AUDIO))
+            { entry->valid = 0; }
+    }
+    if (s->tx_waiters) { icom_network_audio_tx_wake(s); }
+}
+
+void icom_network_audio_tx_cancel(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    if (token.serial == s->tx_serial && token.connection == s->generation)
+        { icom_network_audio_tx_invalidate_locked(s); }
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+static void icom_network_audio_tx_retire(struct icom_network_session *s)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    s->tx_retiring = 1;
+    icom_network_audio_tx_invalidate_locked(s);
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+static int icom_network_audio_tx_open_wake(struct icom_network_session *s)
+{
+    struct sockaddr_in address;
+    socklen_t length = sizeof(address);
+    int rx, tx;
+    if (s->tx_wake_rx >= 0) { return RIG_OK; }
+    rx = socket(AF_INET, SOCK_DGRAM, 0);
+    tx = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (rx < 0 || tx < 0
+#ifndef __MINGW32__
+            || rx >= FD_SETSIZE
+#endif
+            || bind(rx, (struct sockaddr *)&address, sizeof(address))
+            || getsockname(rx, (struct sockaddr *)&address, &length)
+            || connect(tx, (struct sockaddr *)&address, length)
+            || icom_network_session_nonblocking(rx)
+            || icom_network_session_nonblocking(tx))
+    {
+        if (rx >= 0) { icom_network_session_close_fd(rx); }
+        if (tx >= 0) { icom_network_session_close_fd(tx); }
+        return -RIG_EIO;
+    }
+    s->tx_wake_rx = rx;
+    s->tx_wake_tx = tx;
+    return RIG_OK;
+}
+
+int icom_network_audio_tx_begin(struct icom_network_session *s,
+        unsigned connection, struct icom_network_audio_tx_token *token)
+{
+    int result = -RIG_ENAVAIL;
+    if (!token) { return -RIG_EINVAL; }
+    if (pthread_rwlock_tryrdlock(&s->transport_lock)) { return -RIG_ENAVAIL; }
+    pthread_mutex_lock(&s->audio_state_lock);
+    pthread_mutex_lock(&s->audio.lock);
+    if (!s->tx_active && !s->tx_waiters && !s->tx_retiring
+            && connection == s->generation && s->audio_tx_users > 0
+            && s->audio_active && !s->stop_reconnect && icom_network_session_is_valid(s))
+    {
+        result = icom_network_audio_tx_open_wake(s);
+        if (result == RIG_OK)
+        {
+            char drain[32];
+            for (int i = 0; i < 16; ++i)
+                { if (recv(s->tx_wake_rx, drain, sizeof(drain), 0) <= 0) { break; } }
+            icom_network_audio_tx_invalidate_locked(s);
+            for (int i = 0; i < 16; ++i)
+                { if (recv(s->tx_wake_rx, drain, sizeof(drain), 0) <= 0) { break; } }
+            if (++s->tx_serial == 0) { ++s->tx_serial; }
+            s->tx_active = 1;
+            token->serial = s->tx_serial;
+            token->connection = connection;
+        }
+    }
+    pthread_mutex_unlock(&s->audio.lock);
+    pthread_mutex_unlock(&s->audio_state_lock);
+    pthread_rwlock_unlock(&s->transport_lock);
+    return result;
+}
+
+int icom_network_audio_tx_prepare(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, const unsigned char *buf,
+        size_t length, uint64_t first_frame, uint64_t frame_count,
+        int64_t deadline_ms, int retain_on_timeout,
+        struct icom_network_audio_pending *pending)
+{
+    int result = -RIG_ENAVAIL;
+    if (!buf || !pending || !length || length > sizeof(pending->packet) - 0x18
+            || (deadline_ms && retain_on_timeout)) { return -RIG_EINVAL; }
+    if (pthread_rwlock_tryrdlock(&s->transport_lock)) { return -RIG_ENAVAIL; }
+    pthread_mutex_lock(&s->audio.lock);
+    if (icom_network_audio_tx_current(s, token) && !s->tx_prepared)
+    {
+        memset(pending, 0, sizeof(*pending));
+        pending->token = token;
+        pending->payload_length = length;
+        pending->first_frame = first_frame;
+        pending->frame_count = frame_count;
+        pending->deadline_ms = deadline_ms;
+        pending->retain_on_timeout = retain_on_timeout;
+        result = icom_network_packet_build_audio(pending->packet,
+                 sizeof(pending->packet), buf, length, 0x0080,
+                 s->audio_send_sequence++, s->audio.send_sequence++,
+                 s->audio.local_id, s->audio.remote_id);
+        if (result > 0)
+        {
+            pending->length = (size_t)result;
+            s->tx_prepared_sequence = icom_network_get_le16(pending->packet + ICOM_NETWORK_OFF_SEQUENCE);
+            s->tx_prepared = 1;
+            if (s->audio.test_send_skip_packets > 0)
+            {
+                --s->audio.test_send_skip_packets;
+                pending->test_skip = 1;
+            }
+            else if (s->audio.test_send_one_packet)
+            {
+                s->audio.test_send_one_packet = 0;
+                pending->test_drop = 1;
+            }
+            result = RIG_OK;
+        }
+    }
+    pthread_mutex_unlock(&s->audio.lock);
+    pthread_rwlock_unlock(&s->transport_lock);
+    return result;
+}
+
+static ssize_t icom_network_audio_tx_attempt(struct icom_network_session *s,
+        const unsigned char *packet, size_t length, int *error,
+        struct icom_network_audio_pending *pending)
+{
+    const struct icom_network_audio_tx_test_io *io = s->tx_test_io;
+    int injected = io && io->inject_error
+                   ? io->inject_error(io->context, packet, length) : 0;
+    int flags = 0;
+    ssize_t sent;
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    if (!injected && pending && !pending->test_skip
+            && (pending->test_drop || s->audio.test_send_failures > 0))
+    {
+        if (!pending->test_drop) { --s->audio.test_send_failures; }
+        injected = s->audio.test_send_error;
+    }
+    if (injected) { *error = injected; return -1; }
+    if (io && io->send) { return io->send(io->context, packet, length, error); }
+    sent = send(s->audio.fd, (const char *)packet, length, flags);
+    *error = sent < 0 ? icom_network_session_socket_error() : 0;
+    return sent;
+}
+
+static int icom_network_audio_tx_acquire(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token)
+{
+    int valid;
+    if (pthread_rwlock_tryrdlock(&s->transport_lock)) { return -RIG_ENAVAIL; }
+    pthread_mutex_lock(&s->audio.lock);
+    valid = icom_network_audio_tx_current(s, token);
+    if (valid) { ++s->tx_waiters; }
+    pthread_mutex_unlock(&s->audio.lock);
+    if (!valid) { pthread_rwlock_unlock(&s->transport_lock); }
+    return valid ? RIG_OK : -RIG_ENAVAIL;
+}
+
+static void icom_network_audio_tx_release(struct icom_network_session *s)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    --s->tx_waiters;
+    pthread_mutex_unlock(&s->audio.lock);
+    pthread_rwlock_unlock(&s->transport_lock);
+}
+
+static int icom_network_audio_tx_wait_locked_transport(
+        struct icom_network_session *s, struct icom_network_audio_tx_token token,
+        int writable, int64_t until_ms, int short_wait)
+{
+    const struct icom_network_audio_tx_test_io *io = s->tx_test_io;
+    for (;;)
+    {
+        int valid;
+        int64_t remaining;
+        pthread_mutex_lock(&s->audio.lock);
+        valid = icom_network_audio_tx_current(s, token);
+        pthread_mutex_unlock(&s->audio.lock);
+        if (!valid) { return -RIG_ENAVAIL; }
+        remaining = until_ms - icom_network_audio_tx_now(s);
+        if (remaining <= 0) { return RIG_OK; }
+        if (io && io->wait)
+        {
+            io->wait(io->context, writable, until_ms);
+            return RIG_OK;
+        }
+        if (!writable && short_wait && remaining <= 2)
+        {
+            hl_usleep(1000);
+            continue;
+        }
+        /* Cancellation remains bounded if the wake datagram cannot be queued. */
+        if (remaining > 10) { remaining = 10; }
+        fd_set reads, writes;
+        FD_ZERO(&reads); FD_ZERO(&writes);
+        FD_SET(s->tx_wake_rx, &reads);
+        if (writable) { FD_SET(s->audio.fd, &writes); }
+        struct timeval timeout = {remaining / 1000, (remaining % 1000) * 1000};
+        int highest = s->tx_wake_rx > s->audio.fd ? s->tx_wake_rx : s->audio.fd;
+        int ready = select(highest + 1, &reads, writable ? &writes : NULL,
+                           NULL, &timeout);
+        if (ready >= 0)
+        {
+            pthread_mutex_lock(&s->audio.lock);
+            valid = icom_network_audio_tx_current(s, token);
+            if (valid && FD_ISSET(s->tx_wake_rx, &reads))
+            {
+                /* A previous cancellation's UDP wake can arrive after rearming. */
+                char drain[32];
+                for (int i = 0; i < 16; ++i)
+                { if (recv(s->tx_wake_rx, drain, sizeof(drain), 0) <= 0) { break; } }
+            }
+            pthread_mutex_unlock(&s->audio.lock);
+            if (!valid) { return -RIG_ENAVAIL; }
+            if (!ready || (writable && FD_ISSET(s->audio.fd, &writes)))
+                { return RIG_OK; }
+            continue;
+        }
+#ifndef __MINGW32__
+        if (errno == EINTR) { continue; }
+#endif
+        return -RIG_EIO;
+    }
+}
+
+int icom_network_audio_tx_wait(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, int64_t until_ms)
+{
+    int result = icom_network_audio_tx_acquire(s, token);
+    if (result != RIG_OK) { return result; }
+    do
+    {
+        result = icom_network_audio_tx_wait_locked_transport(s, token, 0,
+                                                           until_ms, 1);
+    }
+    while (result == RIG_OK && icom_network_audio_tx_now(s) < until_ms);
+    icom_network_audio_tx_release(s);
+    return result;
+}
+
+static void icom_network_audio_tx_retain(struct icom_network_session *s,
+        const struct icom_network_audio_pending *pending)
+{
+    size_t slot = s->audio.txbuf.head;
+    uint16_t sequence = icom_network_get_le16(pending->packet + ICOM_NETWORK_OFF_SEQUENCE);
+    if (icom_network_txbuf_add(&s->audio.txbuf, sequence, pending->packet,
+                              pending->length, icom_network_now_ms()) == 0)
+    {
+        s->audio.txbuf.e[slot].tx_serial = pending->token.serial;
+        s->audio.txbuf.e[slot].deadline_ms = pending->deadline_ms;
+        /* The first admission establishes onset, ending its start-by allowance. */
+        if (pending->accepted && pending->deadline_ms && pending->first_frame == 0)
+            { s->audio.txbuf.e[slot].deadline_ms = pending->admission_attempt_ms; }
+    }
+}
+
+int icom_network_audio_tx_send_until(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending, int use_audio_deadline)
+{
+    int result, error = 0, previously_writable = 0, short_fallbacks = 0;
+    int64_t deadline;
+    if (!pending || !pending->length) { return -RIG_EINVAL; }
+    if (pending->finished) { return pending->result; }
+    result = icom_network_audio_tx_acquire(s, pending->token);
+    if (result != RIG_OK) { return result; }
+    deadline = icom_network_audio_tx_now(s) + 10;
+    if (pending->deadline_ms
+            && (use_audio_deadline || pending->deadline_ms < deadline))
+        { deadline = pending->deadline_ms; }
+    for (;;)
+    {
+        ssize_t sent;
+        int64_t attempt_ms;
+        pthread_mutex_lock(&s->audio.lock);
+        if (!icom_network_audio_tx_current(s, pending->token))
+        {
+            result = -RIG_ENAVAIL;
+            pthread_mutex_unlock(&s->audio.lock);
+            break;
+        }
+        attempt_ms = icom_network_audio_tx_now(s);
+        if (attempt_ms >= deadline)
+        {
+            if (pending->retain_on_timeout) { icom_network_audio_tx_retain(s, pending); }
+            result = -RIG_ETIMEOUT;
+            pthread_mutex_unlock(&s->audio.lock);
+            break;
+        }
+        sent = icom_network_audio_tx_attempt(s, pending->packet, pending->length,
+                                            &error, pending);
+        if (sent == (ssize_t)pending->length)
+        {
+            pending->accepted = 1;
+            pending->admission_attempt_ms = attempt_ms;
+            icom_network_audio_tx_retain(s, pending);
+            result = (int)pending->payload_length;
+            pthread_mutex_unlock(&s->audio.lock);
+            break;
+        }
+        pthread_mutex_unlock(&s->audio.lock);
+#ifdef __MINGW32__
+        int writable = error == WSAEWOULDBLOCK;
+        int transient = writable || error == WSAENOBUFS;
+#else
+        if (sent < 0 && error == EINTR) { continue; }
+        int writable = error == EAGAIN || error == EWOULDBLOCK;
+        int transient = writable || error == ENOBUFS;
+#endif
+        if (sent >= 0 || !transient)
+        {
+            if (error) { icom_network_session_note_error(&s->audio, "audio TX", error); }
+            result = -RIG_EIO;
+            break;
+        }
+        if (s->tx_wait_hook) { s->tx_wait_hook(s->tx_wait_context); }
+        int timer = !writable || previously_writable;
+        int short_wait = timer && short_fallbacks++ < 2;
+        int64_t until = deadline;
+        if (timer)
+        {
+            int64_t backoff = icom_network_audio_tx_now(s) + (short_wait ? 1 : 10);
+            if (backoff < until) { until = backoff; }
+        }
+        result = icom_network_audio_tx_wait_locked_transport(s, pending->token,
+                        !timer, until, short_wait);
+        if (result != RIG_OK) { break; }
+        previously_writable = !timer;
+    }
+    pthread_mutex_lock(&s->audio.lock);
+    if (pending->token.serial == s->tx_serial) { s->tx_prepared = 0; }
+    pthread_mutex_unlock(&s->audio.lock);
+    pending->finished = 1;
+    pending->result = result;
+    icom_network_audio_tx_release(s);
+    return result;
+}
+
+int icom_network_audio_tx_send(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending)
+{
+    return icom_network_audio_tx_send_until(s, pending, 0);
+}
+
+static void icom_network_audio_tx_replay_locked(struct icom_network_session *s,
+        struct icom_network_txentry *entry)
+{
+    int error = 0;
+    struct icom_network_audio_tx_token token = {s->generation, entry->tx_serial};
+    if (!icom_network_audio_tx_current(s, token)
+            || (entry->deadline_ms && icom_network_audio_tx_now(s) >= entry->deadline_ms))
+    {
+        entry->valid = 0;
+        return;
+    }
+    ssize_t sent = icom_network_audio_tx_attempt(s, entry->data, entry->length,
+                                                &error, NULL);
+    if (sent < 0 && error) { icom_network_session_note_error(&s->audio, "audio replay", error); }
+}
+
+void icom_network_session_test_tx_io(struct icom_network_session *s,
+        const struct icom_network_audio_tx_test_io *io)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    s->tx_test_io = io;
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+void icom_network_session_test_tx_wake(struct icom_network_session *s)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    icom_network_audio_tx_wake(s);
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+void icom_network_session_test_tx_suppress_wake(struct icom_network_session *s,
+        int suppress)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    s->tx_suppress_wake = suppress;
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+void icom_network_session_test_tx_wait_hook(struct icom_network_session *s,
+        void (*hook)(void *), void *context)
+{
+    pthread_mutex_lock(&s->audio.lock);
+    s->tx_wait_hook = hook;
+    s->tx_wait_context = context;
+    pthread_mutex_unlock(&s->audio.lock);
+}
+
+static int icom_network_session_send_once(struct icom_network_session_socket *sock,
+        const uint8_t *packet, size_t length)
+{
+    int flags = 0;
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t sent = send(sock->fd, (const char *)packet, length, flags);
+    if (sent == (ssize_t)length) { return RIG_OK; }
+    if (sent < 0)
+        { icom_network_session_note_error(sock, "audio management send", icom_network_session_socket_error()); }
+    return -RIG_EIO;
+}
+
 static int icom_network_session_send_raw(
     struct icom_network_session_socket *sock, const uint8_t *packet,
     size_t length)
 {
-    return icom_network_session_send_raw_result(sock, packet, length) == RIG_OK
+    return icom_network_session_send_raw_result(sock, packet, length, 0) == RIG_OK
            ? RIG_OK : -RIG_EIO;
 }
 
@@ -547,7 +1058,9 @@ static int icom_network_session_send_tracked(struct icom_network_session_socket
         }
     }
 
-    ret = icom_network_session_send_raw(s, packet, length);
+    ret = s->role == ICOM_NETWORK_ROLE_AUDIO
+          ? icom_network_session_send_once(s, packet, length)
+          : icom_network_session_send_raw(s, packet, length);
     pthread_mutex_unlock(&s->lock);
 
     return ret;
@@ -608,7 +1121,9 @@ static int icom_network_session_send_control_locked(
 
     icom_network_packet_build_control(packet, sizeof(packet), control, sequence,
                                       s->local_id, s->remote_id);
-    return icom_network_session_send_raw(s, packet, sizeof(packet));
+    return s->role == ICOM_NETWORK_ROLE_AUDIO
+           ? icom_network_session_send_once(s, packet, sizeof(packet))
+           : icom_network_session_send_raw(s, packet, sizeof(packet));
 }
 
 static int icom_network_session_send_control(struct icom_network_session_socket
@@ -908,32 +1423,51 @@ static void icom_network_session_civ_rx_push(struct icom_network_session *s,
 static void icom_network_session_answer_retransmit(
     struct icom_network_session_socket *s, uint16_t first, uint16_t last)
 {
-    size_t cursor = 0, packet_length;
-    const uint8_t *p;
+    size_t cursor = 0;
+    struct icom_network_txentry *entry;
     uint16_t sequence, end;
     int replayed = 0, dropped = 0;
 
     pthread_mutex_lock(&s->lock);
-    p = icom_network_txbuf_next_in_range(&s->txbuf, first, last, &cursor,
-                                         &packet_length);
+    entry = icom_network_txbuf_next_in_range(&s->txbuf, first, last, &cursor);
     /* the range up to its oldest stored packet, or all of it */
-    end = p ? icom_network_get_le16(p + ICOM_NETWORK_OFF_SEQUENCE)
-          : (uint16_t)(last + 1);
+    end = entry ? entry->sequence : (uint16_t)(last + 1);
 
     /* stopping at the next sequence to send: none from there on was sent */
     for (sequence = first; sequence != end
             && (int16_t)(s->send_sequence - sequence) > 0;
             sequence = (uint16_t)(sequence + 1))
     {
+        /* A pending audio packet has a sequence but may still be admitted. */
+        if (s->role == ICOM_NETWORK_ROLE_AUDIO && s->session->tx_prepared
+                && sequence == s->session->tx_prepared_sequence) { continue; }
         (void)icom_network_session_send_control_locked(s, ICOM_NETWORK_CTL_IDLE,
                 sequence);
         dropped++;
     }
 
-    for (; p != NULL; p = icom_network_txbuf_next_in_range(&s->txbuf, first,
-            last, &cursor, &packet_length))
+    for (; entry; entry = icom_network_txbuf_next_in_range(&s->txbuf, first,
+                          last, &cursor))
     {
-        (void)icom_network_session_send_raw(s, p, packet_length);
+        if (s->role == ICOM_NETWORK_ROLE_AUDIO && entry->tx_serial)
+        {
+            icom_network_audio_tx_replay_locked(s->session, entry);
+            if (!entry->valid)
+            {
+                (void)icom_network_session_send_control_locked(s, ICOM_NETWORK_CTL_IDLE,
+                        entry->sequence);
+                dropped++;
+                continue;
+            }
+        }
+        else if (s->role == ICOM_NETWORK_ROLE_AUDIO)
+        {
+            (void)icom_network_session_send_once(s, entry->data, entry->length);
+        }
+        else
+        {
+            (void)icom_network_session_send_raw(s, entry->data, entry->length);
+        }
         replayed++;
     }
 
@@ -943,17 +1477,19 @@ static void icom_network_session_answer_retransmit(
               "longer held)\n", __func__, first, last, replayed, dropped);
 }
 
+void icom_network_session_test_tx_replay(struct icom_network_session *s,
+        uint16_t sequence)
+{
+    icom_network_session_answer_retransmit(&s->audio, sequence, sequence);
+}
+
 /* Reply to a retransmit request by replaying stored packets. */
 static void icom_network_session_handle_retransmit_request(
-    struct icom_network_session_socket *s,
-    const uint8_t *buf,
-    int length)
+    struct icom_network_session_socket *s, const uint8_t *buf, int length)
 {
-    size_t i;
-    size_t n = (length > ICOM_NETWORK_HEADER_LEN)
+    size_t n = length > ICOM_NETWORK_HEADER_LEN
                ? (size_t)(length - ICOM_NETWORK_HEADER_LEN) / 4 : 0;
-
-    if (n == 0)
+    if (!n)
     {
         /* single-sequence form: sequence is in the header */
         uint16_t sequence = icom_network_get_le16(buf + ICOM_NETWORK_OFF_SEQUENCE);
@@ -961,8 +1497,7 @@ static void icom_network_session_handle_retransmit_request(
         icom_network_session_answer_retransmit(s, sequence, sequence);
         return;
     }
-
-    for (i = 0; i < n; i++)
+    for (size_t i = 0; i < n; ++i)
     {
         /* Each entry is a range [first, last]; a radio asks for a run of lost
          * packets in one (the IC-7760 and IC-9700 do), so replay all of it. */
@@ -1673,6 +2208,7 @@ icom_network_session_alloc(const struct icom_network_session_config *config)
     s->control.fd = -1;
     s->civ.fd = -1;
     s->audio.fd = -1;
+    s->tx_wake_rx = s->tx_wake_tx = -1;
     s->control.role = ICOM_NETWORK_ROLE_CONTROL;
     s->civ.role = ICOM_NETWORK_ROLE_CIV;
     s->audio.role = ICOM_NETWORK_ROLE_AUDIO;
@@ -1755,6 +2291,7 @@ static void icom_network_session_mark_lost(struct icom_network_session *s,
     rig_debug(RIG_DEBUG_ERR, "%s: session lost (%s)\n", __func__,
               rig_strcommreason(reason));
 
+    icom_network_audio_tx_retire(s);
     if (s->lost_cb) { s->lost_cb(s->lost_ctx, reason); }
 }
 
@@ -2541,6 +3078,9 @@ static int icom_network_session_connect_locked(struct icom_network_session *s)
     s->audio_rx_users = 0;
     s->audio_tx_users = 0;
     s->connected = 1;
+    pthread_mutex_lock(&s->audio.lock);
+    s->tx_retiring = 0;
+    pthread_mutex_unlock(&s->audio.lock);
     pthread_mutex_lock(&s->loss_lock);
 
     if (s->lost) { s->previous_loss_reason = s->loss_reason; }
@@ -2734,7 +3274,9 @@ int icom_network_audio_start(struct icom_network_session *s,
         }
         else
         {
+            pthread_mutex_lock(&s->audio.lock);
             s->audio_tx_users++;
+            pthread_mutex_unlock(&s->audio.lock);
         }
 
         if (generation) { *generation = s->generation; }
@@ -2833,12 +3375,11 @@ void icom_network_audio_stop(struct icom_network_session *s,
         int *users = user == ICOM_NETWORK_AUDIO_RX ? &s->audio_rx_users
                      : &s->audio_tx_users;
 
+        if (user == ICOM_NETWORK_AUDIO_TX) { pthread_mutex_lock(&s->audio.lock); }
         if (*users > 0) { (*users)--; }
-        if (user == ICOM_NETWORK_AUDIO_TX && s->audio_tx_users == 0)
+        if (user == ICOM_NETWORK_AUDIO_TX)
         {
-            /* A later TX attempt must not replay audio from the previous one. */
-            pthread_mutex_lock(&s->audio.lock);
-            icom_network_txbuf_init(&s->audio.txbuf);
+            if (s->audio_tx_users == 0) { icom_network_audio_tx_invalidate_locked(s); }
             pthread_mutex_unlock(&s->audio.lock);
         }
 
@@ -2948,6 +3489,7 @@ int icom_network_audio_send(struct icom_network_session *s,
 {
     uint8_t packet[ICOM_NETWORK_SESSION_PACKET_MAX];
     uint16_t sequence, send_sequence;
+    uint64_t tx_serial;
     int packet_length, ret = -RIG_EIO;
 
     if (length == 0 || length > ICOM_NETWORK_SESSION_PACKET_MAX - 0x18)
@@ -2981,6 +3523,15 @@ int icom_network_audio_send(struct icom_network_session *s,
     }
 
     pthread_mutex_lock(&s->audio.lock);
+    if (s->tx_active || s->tx_retiring || s->tx_waiters
+            || !s->audio_active || s->audio_tx_users == 0)
+    {
+        pthread_mutex_unlock(&s->audio.lock);
+        pthread_rwlock_unlock(&s->transport_lock);
+        return -RIG_ENAVAIL;
+    }
+    ++s->tx_waiters;
+    tx_serial = s->tx_serial;
     sequence = s->audio.send_sequence++;
     send_sequence = s->audio_send_sequence++;
     packet_length = icom_network_packet_build_audio(packet, sizeof(packet), buf,
@@ -3020,12 +3571,16 @@ int icom_network_audio_send(struct icom_network_session *s,
                       "%s: audio sequence %u not retained for retransmit\n",
                       __func__, (unsigned)sequence);
         }
-
-        ret = icom_network_session_send_raw_result(&s->audio, packet,
-                                                   (size_t)packet_length);
-        if (ret == RIG_OK) { ret = (int)length; }
     }
 
+    pthread_mutex_unlock(&s->audio.lock);
+    if (packet_length > 0)
+    {
+        ret = icom_network_session_send_raw_result(&s->audio, packet, (size_t)packet_length, tx_serial);
+        if (ret == RIG_OK) { ret = (int)length; }
+    }
+    pthread_mutex_lock(&s->audio.lock);
+    --s->tx_waiters;
     pthread_mutex_unlock(&s->audio.lock);
     pthread_rwlock_unlock(&s->transport_lock);
 
@@ -3135,6 +3690,7 @@ static int icom_network_session_reestablish(struct icom_network_session *s)
 {
     int ret;
 
+    icom_network_audio_tx_retire(s);
     /* Exclusive: an application call must not send on a socket while it is
      * closed and a new one, possibly with the same descriptor, opened. */
     pthread_rwlock_wrlock(&s->transport_lock);
@@ -3204,6 +3760,7 @@ static void *icom_network_session_reconnect_thread(void *arg)
 
 void icom_network_session_disconnect(struct icom_network_session *s)
 {
+    icom_network_audio_tx_retire(s);
     /* Stop reconnecting first: a teardown is deliberate, and the thread would
      * otherwise race to rebuild what we are dismantling. The flag also cuts
      * short a handshake the thread is in the middle of, so this does not wait
@@ -3233,6 +3790,8 @@ void icom_network_session_free(struct icom_network_session *s)
     icom_network_session_socket_close(&s->control);
     icom_network_session_socket_close(&s->civ);
     icom_network_session_socket_close(&s->audio);
+    if (s->tx_wake_rx >= 0) { icom_network_session_close_fd(s->tx_wake_rx); }
+    if (s->tx_wake_tx >= 0) { icom_network_session_close_fd(s->tx_wake_tx); }
     pthread_mutex_destroy(&s->control.lock);
     pthread_mutex_destroy(&s->civ.lock);
     pthread_mutex_destroy(&s->audio.lock);

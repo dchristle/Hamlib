@@ -1778,6 +1778,15 @@ void test_tx_partial_frame_loss_excludes_padding(void)
 void test_tx_padding_packet_loss_has_no_lost_samples(void)
 { tx_packet_loss_case(1, 1); }
 
+static int persistent_tx_blockage(void *context, const unsigned char *packet,
+                                  size_t length)
+{
+    (void)context;
+    (void)packet;
+    (void)length;
+    return TEST_TRANSIENT_SOCKET_ERROR;
+}
+
 void test_tx_sustained_send_loss_fails_only_tx(void)
 {
     struct mock_server mock;
@@ -1792,9 +1801,10 @@ void test_tx_sustained_send_loss_fails_only_tx(void)
     check_fresh_read(rig, rx, mock_audio);
     TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
                             RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
-    icom_network_session_test_fail_audio_sends(session,
-                                              TEST_TRANSIENT_SOCKET_ERROR,
-                                              100000);
+    const struct icom_network_audio_tx_test_io io = {
+        .inject_error = persistent_tx_blockage
+    };
+    icom_network_session_test_tx_io(session, &io);
     int16_t frame[960] = { 1000 };
     int result = RIG_OK;
     int64_t started = icom_network_now_ms();
@@ -1815,6 +1825,7 @@ void test_tx_sustained_send_loss_fails_only_tx(void)
     TEST_CHECK(icom_network_session_is_valid(session));
     TEST_CHECK(mock.audio_tx_bytes == 0);
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    icom_network_session_test_tx_io(session, NULL);
     check_rx_after_tx_close(rig, rx, &mock);
     TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
     rig_close(rig);
@@ -1822,8 +1833,6 @@ void test_tx_sustained_send_loss_fails_only_tx(void)
     mock_stop(&mock);
 }
 
-/* The same policy gates both native-rate backends; virtual time isolates
- * deadline semantics from OS scheduling in the loopback protocol cases. */
 static void test_tx_lead_timeline(void)
 {
     for (int lead = 100; lead <= 200; lead += 100)
@@ -1832,23 +1841,190 @@ static void test_tx_lead_timeline(void)
         struct stream_tx_lead p = { .lead_ms = lead };
         unsigned block = rate / 50;
         TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 0);
-        for (int n = 0; n < lead / 20; ++n)
+        TEST_CHECK(stream_tx_lead_wait(&p, 1039, rate, block) == 0);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1040, rate, block) == -1);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1041, rate, block) == -1);
+        TEST_CHECK(p.epoch_ms == 1000);
+        TEST_CHECK(p.frames == 0);
+        stream_tx_lead_admitted(&p, 1000);
+        for (int n = 1; n < lead / 20; ++n)
         {
+            p.frames = (uint64_t)n * block;
             TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 0);
-            p.frames += block;
         }
+        p.frames += block;
         TEST_CHECK(stream_tx_lead_wait(&p, 1000, rate, block) == 20);
         TEST_CHECK(stream_tx_lead_wait(&p, 1058, rate, block) == 0);
-        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 20, rate, block) == 0);
         TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead - 1, rate, block) == 0);
         TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead, rate, block) == -1);
+        TEST_CHECK(stream_tx_lead_wait(&p, 1000 + lead + 1, rate, block) == -1);
         TEST_CHECK(p.epoch_ms == 1000);
+        TEST_CHECK(p.frames == (uint64_t)rate * lead / 1000);
     }
-    struct stream_tx_lead short_first = { .lead_ms = 100 };
-    TEST_CHECK(stream_tx_lead_wait(&short_first, 500, 12000, 194) == 0);
-    short_first.frames += 194;
-    TEST_CHECK(stream_tx_lead_wait(&short_first, 539, 12000, 240) == 0);
-    TEST_CHECK(stream_tx_lead_wait(&short_first, 540, 12000, 240) == -1);
+    struct stream_tx_lead startup = { .lead_ms = 200 };
+    TEST_CHECK(stream_tx_lead_wait(&startup, 1000, 48000, 480) == 0);
+    stream_tx_lead_admitted(&startup, 1002);
+    startup.frames = 3840;
+    TEST_CHECK(stream_tx_lead_wait(&startup, 1041, 48000, 480) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&startup, 1081, 48000, 480) == 0);
+    TEST_CHECK(stream_tx_lead_wait(&startup, 1082, 48000, 480) == -1);
+    stream_tx_lead_admitted(&startup, 1085);
+    TEST_CHECK(startup.onset_lower_bound_ms == 1002);
+    TEST_CHECK(startup.epoch_ms == 1000);
+    TEST_CHECK(startup.frames == 3840);
+
+    struct stream_tx_lead fragment = { .lead_ms = 100 };
+    TEST_CHECK(stream_tx_lead_wait(&fragment, 2000, 48000, 960) == 0);
+    stream_tx_lead_admitted(&fragment, 2000);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2013, 48000, 682, 960) == 0);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2014, 48000, 682, 960) == -1);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2015, 48000, 682, 960) == -1);
+    TEST_CHECK(fragment.frames == 0);
+}
+
+struct pending_wait_gate
+{
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int entered;
+    int released;
+};
+
+static void pause_pending_retry(void *context)
+{
+    struct pending_wait_gate *gate = context;
+    pthread_mutex_lock(&gate->lock);
+    gate->entered = 1;
+    pthread_cond_broadcast(&gate->changed);
+    while (!gate->released) { pthread_cond_wait(&gate->changed, &gate->lock); }
+    pthread_mutex_unlock(&gate->lock);
+}
+
+static int wait_pending_retry(struct pending_wait_gate *gate)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    pthread_mutex_lock(&gate->lock);
+    while (!gate->entered)
+    {
+        if (pthread_cond_timedwait(&gate->changed, &gate->lock, &until)) { break; }
+    }
+    int entered = gate->entered;
+    pthread_mutex_unlock(&gate->lock);
+    return entered;
+}
+
+static void release_pending_retry(struct pending_wait_gate *gate)
+{
+    pthread_mutex_lock(&gate->lock);
+    gate->released = 1;
+    pthread_cond_broadcast(&gate->changed);
+    pthread_mutex_unlock(&gate->lock);
+}
+
+static void (*pending_original_cancel)(struct rig_stream *);
+static int pending_terminal_calls;
+
+static void observe_pending_cancel(struct rig_stream *stream)
+{
+    pending_original_cancel(stream);
+    ++pending_terminal_calls;
+}
+
+static void test_tx_pending_cancel_before_backend_close(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, NULL);
+    TEST_ASSERT(rig != NULL);
+    struct icom_priv_data *priv = STATE(rig)->priv;
+    rig_stream_t *rx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_RX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &rx) == RIG_OK);
+    check_fresh_read(rig, rx, mock_audio);
+    for (int failed = 0; failed < 2; ++failed)
+    {
+        struct pending_wait_gate gate = {0};
+        pthread_mutex_init(&gate.lock, NULL);
+        pthread_cond_init(&gate.changed, NULL);
+        rig_stream_t *tx = NULL;
+        TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+        pthread_mutex_lock(&tx->ringbuf.lock);
+        pending_original_cancel = tx->cancel;
+        pending_terminal_calls = 0;
+        tx->cancel = observe_pending_cancel;
+        pthread_mutex_unlock(&tx->ringbuf.lock);
+        TEST_ASSERT(pending_original_cancel != NULL);
+        icom_network_session_test_tx_wait_hook(priv->netsession, pause_pending_retry, &gate);
+        icom_network_session_test_fail_audio_sends(priv->netsession,
+                                                  TEST_TRANSIENT_SOCKET_ERROR, 1);
+        int16_t frame[960];
+        for (unsigned i = 0; i < sizeof(frame) / sizeof(frame[0]); ++i)
+            { frame[i] = (int16_t)(i + 100); }
+        size_t written = 0;
+        int before = mock.audio_tx_bytes;
+        TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written, 20, NULL) == RIG_OK);
+        int entered = wait_pending_retry(&gate);
+        TEST_CHECK(entered);
+        int ring_free = pthread_mutex_trylock(&tx->ringbuf.lock) == 0;
+        TEST_CHECK(ring_free);
+        if (ring_free)
+        {
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+            TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written, 0, NULL) == RIG_OK);
+            TEST_CHECK(written == sizeof(frame));
+        }
+        if (!ring_free) { release_pending_retry(&gate); }
+        struct rig_stream_state *state = STATE(rig)->stream_state;
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use++;
+        pthread_mutex_unlock(&state->stream_mutex);
+        if (failed) { stream_mark_failed(tx, RIG_COMM_REASON_NONE); }
+        struct tx_close_context close = {rig, tx, -999};
+        pthread_t closer;
+        TEST_ASSERT(pthread_create(&closer, NULL, close_tx_stream, &close) == 0);
+        int closing = 0;
+        for (int i = 0; i < 1000 && !closing; ++i)
+        {
+            pthread_mutex_lock(&tx->ringbuf.lock);
+            closing = tx->ringbuf.closing;
+            if (closing) { TEST_CHECK(pending_terminal_calls == 1 + failed); }
+            pthread_mutex_unlock(&tx->ringbuf.lock);
+            if (!closing) { usleep(1000); }
+        }
+        TEST_CHECK(closing);
+        release_pending_retry(&gate);
+        pthread_mutex_lock(&state->stream_mutex);
+        tx->in_use--;
+        pthread_cond_broadcast(&state->stream_idle);
+        pthread_mutex_unlock(&state->stream_mutex);
+        pthread_join(closer, NULL);
+        TEST_CHECK(close.result == RIG_OK);
+        icom_network_session_test_tx_wait_hook(priv->netsession, NULL, NULL);
+        TEST_CHECK(mock.audio_tx_bytes == before);
+        TEST_CHECK(icom_network_session_is_valid(priv->netsession));
+        pthread_cond_destroy(&gate.changed);
+        pthread_mutex_destroy(&gate.lock);
+        const uint16_t sequence[] = {(uint16_t)(failed + 1)};
+        uint8_t expected[16] = {0};
+        for (unsigned i = 0; i < sizeof(expected); i += 2)
+            { expected[i] = (uint8_t)sequence[0]; }
+        script_audio(&mock, sequence, 1);
+        check_fresh_read(rig, rx, expected);
+
+        TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                                RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+        TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written, 20, NULL) == RIG_OK);
+        TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+        wait_tx_bytes(&mock, before + sizeof(frame));
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    }
+    rig_stream_close(rig, rx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
 }
 
 static void test_tx_lead_tail_and_exhaustion(void)
@@ -1897,6 +2073,7 @@ static void test_tx_lead_tail_and_exhaustion(void)
 TEST_LIST =
 {
     { "tx_lead_timeline", test_tx_lead_timeline },
+    { "tx_pending_cancel_before_backend_close", test_tx_pending_cancel_before_backend_close },
     { "tx_lead_tail_and_exhaustion", test_tx_lead_tail_and_exhaustion },
     { "tx_first_packet_loss_preserves_stream", test_tx_first_packet_loss_preserves_stream },
     { "tx_second_packet_loss_preserves_stream", test_tx_second_packet_loss_preserves_stream },

@@ -82,6 +82,7 @@ static int stream_teardown(struct rig_stream_state *ss,
     pthread_mutex_lock(&stream->ringbuf.lock);
     stream->active = 0;
     stream->ringbuf.closing = 1;
+    if (stream->cancel) { stream->cancel(stream); }
     stream->write_event_closing = 1;
     pthread_cond_broadcast(&stream->ringbuf.data_available);
     pthread_cond_broadcast(&stream->write_event_available);
@@ -2781,6 +2782,7 @@ void stream_mark_failed(struct rig_stream *stream, unsigned int reason)
     {
         stream->ringbuf.failed = 1;
         stream->fail_reason = reason;
+        if (stream->cancel) { stream->cancel(stream); }
     }
 
     pthread_cond_broadcast(&stream->ringbuf.data_available);

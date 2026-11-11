@@ -57,6 +57,8 @@ int icom_network_txbuf_add(struct icom_network_txbuf *tb, uint16_t sequence,
     e->sequence   = sequence;
     e->valid = 1;
     e->ts_ms = now_ms;
+    e->tx_serial = 0;
+    e->deadline_ms = 0;
     e->length   = length;
     memcpy(e->data, data, length);
 
@@ -65,8 +67,8 @@ int icom_network_txbuf_add(struct icom_network_txbuf *tb, uint16_t sequence,
     return 0;
 }
 
-const uint8_t *icom_network_txbuf_next_in_range(struct icom_network_txbuf *tb,
-        uint16_t first, uint16_t last, size_t *cursor, size_t *length)
+struct icom_network_txentry *icom_network_txbuf_next_in_range(struct icom_network_txbuf *tb,
+        uint16_t first, uint16_t last, size_t *cursor)
 {
     uint16_t span = (uint16_t)(last - first);
 
@@ -82,9 +84,7 @@ const uint8_t *icom_network_txbuf_next_in_range(struct icom_network_txbuf *tb,
 
         if (e->valid && offset <= span)
         {
-            if (length) { *length = e->length; }
-
-            return e->data;
+            return e;
         }
     }
 

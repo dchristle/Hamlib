@@ -40,8 +40,10 @@ static const uint8_t *stored(struct icom_network_txbuf *tb, uint16_t sequence,
 {
     size_t cursor = 0;
 
-    return icom_network_txbuf_next_in_range(tb, sequence, sequence, &cursor,
-                                            length);
+    struct icom_network_txentry *entry =
+        icom_network_txbuf_next_in_range(tb, sequence, sequence, &cursor);
+    if (entry && length) { *length = entry->length; }
+    return entry ? entry->data : NULL;
 }
 
 void test_txbuf_add_get(void)
@@ -116,8 +118,8 @@ void test_txbuf_range_wraps(void)
 {
     struct icom_network_txbuf tb;
     uint8_t d[1];
-    const uint8_t *p;
-    size_t cursor = 0, length = 0;
+    struct icom_network_txentry *entry;
+    size_t cursor = 0;
     int i, found = 0;
 
     icom_network_txbuf_init(&tb);
@@ -131,10 +133,10 @@ void test_txbuf_range_wraps(void)
         icom_network_txbuf_add(&tb, sequence, d, 1, 0);
     }
 
-    while ((p = icom_network_txbuf_next_in_range(&tb, 0xfffe, 0x0001, &cursor,
-                &length)) != NULL)
+    while ((entry = icom_network_txbuf_next_in_range(&tb, 0xfffe, 0x0001,
+                    &cursor)) != NULL)
     {
-        TEST_CHECK(length == 1 && p[0] == (uint8_t)(0xfe + found));
+        TEST_CHECK(entry->length == 1 && entry->data[0] == (uint8_t)(0xfe + found));
         found++;
     }
 

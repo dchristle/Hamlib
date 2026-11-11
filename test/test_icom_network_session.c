@@ -692,6 +692,662 @@ void test_session_civ_duplicate_dropped(void)
 #define TEST_HARD_SOCKET_ERROR      ECONNREFUSED
 #endif
 
+struct pending_script
+{
+    struct icom_network_session *session;
+    struct icom_network_audio_tx_token token;
+    int64_t now;
+    int errors[4], advances[4];
+    int wait_writable[4];
+    int64_t wait_until[4];
+    int attempts, accepted, waits, cancel_wait, cancelled;
+    unsigned char packet[1500];
+    size_t length;
+};
+
+static int64_t pending_now(void *context)
+{
+    return ((struct pending_script *)context)->now;
+}
+
+static int pending_send(void *context, const unsigned char *packet,
+        size_t length, int *error)
+{
+    struct pending_script *p = context;
+    if (p->attempts == 0)
+    {
+        TEST_ASSERT(length <= sizeof(p->packet));
+        memcpy(p->packet, packet, length);
+        p->length = length;
+    }
+    else
+    {
+        TEST_CHECK(length == p->length);
+        TEST_CHECK(memcmp(p->packet, packet, length) == 0);
+    }
+    *error = p->attempts < 4 ? p->errors[p->attempts] : 0;
+    ++p->attempts;
+    if (*error) { return -1; }
+    ++p->accepted;
+    return (int)length;
+}
+
+static void pending_wait(void *context, int writable, int64_t until_ms)
+{
+    struct pending_script *p = context;
+    TEST_ASSERT(p->waits < 4);
+    p->wait_writable[p->waits] = writable;
+    p->wait_until[p->waits] = until_ms;
+    p->now += p->advances[p->waits++];
+    if (p->cancel_wait)
+    {
+        icom_network_audio_tx_cancel(p->session, p->token);
+        p->cancelled = 1;
+    }
+}
+
+static void test_session_pending_decisions(void)
+{
+#ifdef __MINGW32__
+    const int exhausted = WSAENOBUFS;
+    const int interrupted = WSAEINTR;
+    const int interrupted_result = -RIG_EIO, interrupted_attempts = 1;
+#else
+    const int exhausted = ENOBUFS;
+    const int interrupted = EINTR;
+    const int interrupted_result = 16, interrupted_attempts = 2;
+#endif
+    struct pending_case
+    {
+        const char *name;
+        int errors[4], advances[4];
+        int deadline, extended, cancel, result, attempts, first_frame;
+        int waits, writable[4], until[4];
+    } cases[] = {
+        {"before_expiry", {TEST_TRANSIENT_SOCKET_ERROR}, {4}, 5,0,0,16,2,480,1,{1},{5}},
+        {"at_expiry", {TEST_TRANSIENT_SOCKET_ERROR}, {5}, 5,0,0,-RIG_ETIMEOUT,1,480,1,{1},{5}},
+        {"after_expiry", {TEST_TRANSIENT_SOCKET_ERROR}, {6}, 5,0,0,-RIG_ETIMEOUT,1,480,1,{1},{5}},
+        {"readiness_is_a_hint", {TEST_TRANSIENT_SOCKET_ERROR,TEST_TRANSIENT_SOCKET_ERROR}, {1,1}, 20,0,0,16,3,480,2,{1,0},{10,2}},
+        {"readiness_keeps_original_deadline", {TEST_TRANSIENT_SOCKET_ERROR,TEST_TRANSIENT_SOCKET_ERROR,TEST_TRANSIENT_SOCKET_ERROR}, {3,1,6}, 20,0,0,-RIG_ETIMEOUT,3,480,3,{1,0,1},{10,4,10}},
+        {"hard_error", {TEST_HARD_SOCKET_ERROR}, {0}, 20,0,0,-RIG_EIO,1,480,0,{0},{0}},
+        {"cancel_before_admission", {0}, {0}, 20,0,1,-RIG_ENAVAIL,0,480,0,{0},{0}},
+        {"cancel_after_readiness", {TEST_TRANSIENT_SOCKET_ERROR}, {1}, 20,0,2,-RIG_ENAVAIL,1,480,1,{1},{10}},
+        {"local_cap_wins", {TEST_TRANSIENT_SOCKET_ERROR}, {10}, 100,0,0,-RIG_ETIMEOUT,1,480,1,{1},{10}},
+        {"audio_deadline_progress", {TEST_TRANSIENT_SOCKET_ERROR}, {40}, 100,1,0,16,2,480,1,{1},{100}},
+        {"audio_deadline_exhausted", {TEST_TRANSIENT_SOCKET_ERROR}, {40}, 40,1,0,-RIG_ETIMEOUT,1,480,1,{1},{40}},
+        {"resource_exhaustion", {exhausted}, {1}, 20,0,0,16,2,480,1,{0},{1}},
+        {"interruption", {interrupted}, {0}, 20,0,0,interrupted_result,interrupted_attempts,480,0,{0},{0}},
+        {"first_admission_replay_expires", {0}, {0}, 40,0,0,16,1,0,0,{0},{0}}
+    };
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+    unsigned char pcm[16];
+    for (size_t i = 0; i < sizeof(pcm); ++i) { pcm[i] = (unsigned char)i; }
+    uint16_t previous = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        struct pending_case *c = &cases[i];
+        TEST_CASE(c->name);
+        struct pending_script script = {.session = s, .now = 1000};
+        memcpy(script.errors, c->errors, sizeof(script.errors));
+        memcpy(script.advances, c->advances, sizeof(script.advances));
+        TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &script.token) == RIG_OK);
+        struct icom_network_audio_tx_test_io io = {
+            .context = &script, .now = pending_now, .send = pending_send, .wait = pending_wait
+        };
+        icom_network_session_test_tx_io(s, &io);
+        struct icom_network_audio_pending packet, second;
+        TEST_ASSERT(icom_network_audio_tx_prepare(s, script.token, pcm, sizeof(pcm),
+            c->first_frame, 8, script.now + c->deadline, 0, &packet) == RIG_OK);
+        TEST_CHECK(icom_network_audio_tx_prepare(s, script.token, pcm, sizeof(pcm),
+            488, 8, script.now + c->deadline, 0, &second) == -RIG_ENAVAIL);
+        uint16_t sequence = icom_network_get_le16(packet.packet + ICOM_NETWORK_OFF_SEQUENCE);
+        if (i) { TEST_CHECK(sequence == (uint16_t)(previous + 1)); }
+        previous = sequence;
+        TEST_CHECK(icom_network_get_be16(packet.packet + ICOM_NETWORK_AUDIO_OFF_SEND_SEQ) == i);
+        TEST_CHECK(memcmp(packet.packet + 0x18, pcm, sizeof(pcm)) == 0);
+        TEST_CHECK(packet.first_frame == (uint64_t)c->first_frame && packet.frame_count == 8);
+        icom_network_session_test_tx_replay(s, sequence);
+        TEST_CHECK(script.attempts == 0);
+        if (c->cancel == 1) { icom_network_audio_tx_cancel(s, script.token); }
+        if (c->cancel == 2) { script.cancel_wait = 1; }
+        int result = icom_network_audio_tx_send_until(s, &packet, c->extended);
+        TEST_CHECK_(result == c->result, "result=%d expected=%d", result, c->result);
+        TEST_CHECK_(script.attempts == c->attempts, "attempts=%d expected=%d", script.attempts, c->attempts);
+        TEST_CHECK(script.waits == c->waits);
+        for (int w = 0; w < script.waits; ++w)
+        {
+            TEST_CHECK(script.wait_writable[w] == c->writable[w]);
+            TEST_CHECK(script.wait_until[w] == 1000 + c->until[w]);
+        }
+        if (result == 16)
+        {
+            TEST_CHECK(packet.accepted && packet.admission_attempt_ms == script.now);
+            TEST_CHECK(icom_network_audio_tx_send(s, &packet) == 16);
+            TEST_CHECK(script.attempts == c->attempts);
+            icom_network_session_test_tx_replay(s, sequence);
+            TEST_CHECK(script.attempts == c->attempts + (c->first_frame ? 1 : 0));
+            script.now = packet.deadline_ms;
+            int attempts = script.attempts;
+            icom_network_session_test_tx_replay(s, sequence);
+            TEST_CHECK(script.attempts == attempts);
+        }
+        else
+        {
+            int attempts = script.attempts;
+            icom_network_session_test_tx_replay(s, sequence);
+            TEST_CHECK(script.attempts == attempts);
+        }
+        icom_network_audio_tx_cancel(s, script.token);
+        int attempts = script.attempts;
+        icom_network_session_test_tx_replay(s, sequence);
+        TEST_CHECK(script.attempts == attempts);
+        icom_network_session_test_tx_io(s, NULL);
+    }
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+static void test_session_pending_legacy_drop_and_replacement(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+    struct pending_script script = {.session = s, .now = 1000,
+        .errors = {TEST_TRANSIENT_SOCKET_ERROR}, .advances = {10}};
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &script.token) == RIG_OK);
+    struct icom_network_audio_tx_test_io io = {
+        .context = &script, .now = pending_now, .send = pending_send, .wait = pending_wait
+    };
+    icom_network_session_test_tx_io(s, &io);
+    unsigned char pcm[16] = {0};
+    struct icom_network_audio_pending packet;
+    TEST_CHECK(icom_network_audio_tx_prepare(s, script.token, pcm, sizeof(pcm),
+               0,8,1100,1,&packet) == -RIG_EINVAL);
+    TEST_ASSERT(icom_network_audio_tx_prepare(s, script.token, pcm, sizeof(pcm),
+               0,8,0,1,&packet) == RIG_OK);
+    TEST_CHECK(icom_network_audio_tx_send(s, &packet) == -RIG_ETIMEOUT);
+    uint16_t sequence = icom_network_get_le16(packet.packet + ICOM_NETWORK_OFF_SEQUENCE);
+    icom_network_session_test_tx_replay(s, sequence);
+    TEST_CHECK(script.accepted == 1);
+    struct icom_network_audio_tx_token old = script.token;
+    icom_network_audio_tx_cancel(s, old);
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &script.token) == RIG_OK);
+    TEST_CHECK(script.token.serial != old.serial);
+    icom_network_audio_tx_cancel(s, old);
+    icom_network_session_test_tx_replay(s, sequence);
+    TEST_CHECK(script.accepted == 1);
+    TEST_CHECK(icom_network_audio_tx_prepare(s, old, pcm, sizeof(pcm),0,8,0,0,&packet) == -RIG_ENAVAIL);
+    TEST_ASSERT(icom_network_audio_tx_prepare(s, script.token, pcm, sizeof(pcm),0,8,0,0,&packet) == RIG_OK);
+    script.attempts = 0;
+    memset(script.errors, 0, sizeof(script.errors));
+    TEST_CHECK(icom_network_audio_tx_send(s, &packet) == 16);
+    icom_network_audio_tx_cancel(s, script.token);
+    icom_network_session_test_tx_io(s, NULL);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+struct pending_native_wait
+{
+    struct icom_network_session *session;
+    struct icom_network_audio_pending packet;
+    pthread_mutex_t lock;
+    pthread_cond_t condition;
+    int waiting, release, result;
+};
+
+static void pending_native_hook(void *context)
+{
+    struct pending_native_wait *p = context;
+    pthread_mutex_lock(&p->lock);
+    p->waiting = 1;
+    pthread_cond_broadcast(&p->condition);
+    while (!p->release) { pthread_cond_wait(&p->condition, &p->lock); }
+    pthread_mutex_unlock(&p->lock);
+}
+
+static void *pending_native_send(void *context)
+{
+    struct pending_native_wait *p = context;
+    p->result = icom_network_audio_tx_send_until(p->session, &p->packet, 1);
+    return NULL;
+}
+
+static void *pending_native_disconnect(void *context)
+{
+    struct pending_native_wait *p = context;
+    icom_network_session_disconnect(p->session);
+    return NULL;
+}
+
+static void test_session_pending_cancel_and_disconnect(void)
+{
+    for (int disconnect = 0; disconnect < 2; ++disconnect)
+    {
+        TEST_CASE_("disconnect_%d", disconnect);
+        struct mock_server mock;
+        struct icom_network_session_config config;
+        mock_start(&mock);
+        capability_config(&config, &mock, "IC-7610");
+        config.tx_enable = 1;
+        struct icom_network_session *s = icom_network_session_alloc(&config);
+        TEST_ASSERT(s != NULL);
+        TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+        unsigned generation;
+        TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+        struct icom_network_audio_tx_token token, newer;
+        TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &token) == RIG_OK);
+        unsigned char pcm[16] = {0};
+        struct pending_native_wait wait = {.session = s};
+        pthread_mutex_init(&wait.lock, NULL);
+        pthread_cond_init(&wait.condition, NULL);
+        TEST_ASSERT(icom_network_audio_tx_prepare(s, token, pcm, sizeof(pcm),
+            480,8,icom_network_now_ms()+2000,0,&wait.packet) == RIG_OK);
+        icom_network_session_test_fail_audio_sends(s, TEST_TRANSIENT_SOCKET_ERROR, 10000);
+        icom_network_session_test_tx_wait_hook(s, pending_native_hook, &wait);
+        pthread_t thread;
+        TEST_ASSERT(pthread_create(&thread, NULL, pending_native_send, &wait) == 0);
+        pthread_mutex_lock(&wait.lock);
+        while (!wait.waiting) { pthread_cond_wait(&wait.condition, &wait.lock); }
+        pthread_mutex_unlock(&wait.lock);
+        pthread_t disconnect_thread;
+        if (disconnect)
+        {
+            TEST_ASSERT(pthread_create(&disconnect_thread, NULL,
+                        pending_native_disconnect, &wait) == 0);
+        }
+        else
+        {
+            /* Cancel does not require the transport lease held by the waiter. */
+            icom_network_audio_tx_cancel(s, token);
+            TEST_CHECK(icom_network_audio_tx_begin(s, generation, &newer) == -RIG_ENAVAIL);
+        }
+        pthread_mutex_lock(&wait.lock);
+        wait.release = 1;
+        pthread_cond_broadcast(&wait.condition);
+        pthread_mutex_unlock(&wait.lock);
+        pthread_join(thread, NULL);
+        if (disconnect) { pthread_join(disconnect_thread, NULL); }
+        TEST_CHECK(wait.result == -RIG_ENAVAIL);
+        TEST_CHECK(mock.audio_tx_bytes == 0);
+        icom_network_session_test_tx_wait_hook(s, NULL, NULL);
+        icom_network_session_test_fail_audio_sends(s, 0, 0);
+        if (!disconnect)
+        {
+            TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &newer) == RIG_OK);
+            TEST_ASSERT(icom_network_audio_tx_prepare(s, newer, pcm,sizeof(pcm),0,8,0,0,&wait.packet) == RIG_OK);
+            TEST_CHECK(icom_network_audio_tx_send(s, &wait.packet) == 16);
+            TEST_CHECK(icom_network_session_is_valid(s));
+            icom_network_audio_tx_cancel(s, newer);
+            icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+        }
+        else { TEST_CHECK(icom_network_audio_tx_begin(s, generation, &newer) == -RIG_ENAVAIL); }
+        pthread_cond_destroy(&wait.condition);
+        pthread_mutex_destroy(&wait.lock);
+        icom_network_session_free(s);
+        mock_stop(&mock);
+    }
+}
+
+static void *pending_native_eligibility_wait(void *context)
+{
+    struct pending_native_wait *p = context;
+    pthread_mutex_lock(&p->lock);
+    p->waiting = 1;
+    pthread_cond_signal(&p->condition);
+    pthread_mutex_unlock(&p->lock);
+    p->result = icom_network_audio_tx_wait(p->session, p->packet.token,
+                                          icom_network_now_ms() + 2000);
+    return NULL;
+}
+
+static void test_session_pending_cancel_without_wake(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+    struct pending_native_wait wait = {.session = s};
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &wait.packet.token) == RIG_OK);
+    pthread_mutex_init(&wait.lock, NULL);
+    pthread_cond_init(&wait.condition, NULL);
+    icom_network_session_test_tx_suppress_wake(s, 1);
+    pthread_t thread;
+    TEST_ASSERT(pthread_create(&thread, NULL, pending_native_eligibility_wait, &wait) == 0);
+    pthread_mutex_lock(&wait.lock);
+    while (!wait.waiting) { pthread_cond_wait(&wait.condition, &wait.lock); }
+    pthread_mutex_unlock(&wait.lock);
+    hl_usleep(50000);
+    int64_t before = icom_network_now_ms();
+    icom_network_audio_tx_cancel(s, wait.packet.token);
+    pthread_join(thread, NULL);
+    int64_t elapsed = icom_network_now_ms() - before;
+    TEST_CHECK(wait.result == -RIG_ENAVAIL);
+    TEST_CHECK_(elapsed < 500, "cancel without wake took %lld ms", (long long)elapsed);
+    pthread_cond_destroy(&wait.condition);
+    pthread_mutex_destroy(&wait.lock);
+    icom_network_session_test_tx_suppress_wake(s, 0);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+static void *pending_legacy_send(void *context)
+{
+    struct pending_native_wait *p = context;
+    unsigned char pcm[16] = {0};
+    p->result = icom_network_audio_send(p->session, p->packet.token.connection,
+                                       pcm, sizeof(pcm));
+    return NULL;
+}
+
+static void test_session_legacy_pending_stop_with_rx(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_RX, &generation) == RIG_OK);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, NULL) == RIG_OK);
+    struct pending_native_wait wait = {.session = s};
+    wait.packet.token.connection = generation;
+    pthread_mutex_init(&wait.lock, NULL);
+    pthread_cond_init(&wait.condition, NULL);
+    icom_network_session_test_fail_audio_sends(s, TEST_TRANSIENT_SOCKET_ERROR, 1000);
+    icom_network_session_test_tx_wait_hook(s, pending_native_hook, &wait);
+    pthread_t thread;
+    int64_t before = icom_network_now_ms();
+    TEST_ASSERT(pthread_create(&thread, NULL, pending_legacy_send, &wait) == 0);
+    pthread_mutex_lock(&wait.lock);
+    while (!wait.waiting) { pthread_cond_wait(&wait.condition, &wait.lock); }
+    pthread_mutex_unlock(&wait.lock);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, NULL) == RIG_OK);
+    struct icom_network_audio_tx_token token;
+    TEST_CHECK(icom_network_audio_tx_begin(s, generation, &token) == -RIG_ENAVAIL);
+    icom_network_session_test_fail_audio_sends(s, 0, 0);
+    pthread_mutex_lock(&wait.lock);
+    wait.release = 1;
+    pthread_cond_signal(&wait.condition);
+    pthread_mutex_unlock(&wait.lock);
+    pthread_join(thread, NULL);
+    printf("legacy_pending_stop,result=%d,elapsed_ms=%lld\n", wait.result,
+           (long long)(icom_network_now_ms() - before));
+    TEST_CHECK(wait.result == -RIG_ENAVAIL || wait.result == -RIG_ETIMEOUT);
+    TEST_CHECK(mock.audio_tx_bytes == 0);
+    TEST_CHECK(icom_network_session_is_valid(s));
+    icom_network_session_test_tx_wait_hook(s, NULL, NULL);
+    icom_network_session_test_fail_audio_sends(s, 0, 0);
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &token) == RIG_OK);
+    icom_network_audio_tx_cancel(s, token);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_RX, generation);
+    pthread_cond_destroy(&wait.condition);
+    pthread_mutex_destroy(&wait.lock);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+struct pending_native_probe
+{
+    int hold_ms, attempts;
+    int64_t release_ms;
+    unsigned char packet[1500];
+    size_t length;
+};
+
+static int pending_native_inject(void *context, const unsigned char *packet,
+        size_t length)
+{
+    struct pending_native_probe *p = context;
+    if (!p->attempts)
+    {
+        TEST_ASSERT(length <= sizeof(p->packet));
+        memcpy(p->packet, packet, length);
+        p->length = length;
+        p->release_ms = icom_network_now_ms() + p->hold_ms;
+    }
+    else
+    {
+        TEST_CHECK(length == p->length);
+        TEST_CHECK(memcmp(p->packet, packet, length) == 0);
+    }
+    ++p->attempts;
+    return p->attempts == 1 || icom_network_now_ms() < p->release_ms
+           ? TEST_TRANSIENT_SOCKET_ERROR : 0;
+}
+
+static double pending_process_cpu_ms(void)
+{
+#ifdef __MINGW32__
+    FILETIME created, exited, kernel, user;
+    TEST_ASSERT(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user));
+    uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    return (double)(k + u) / 10000;
+#else
+    return (double)clock() * 1000 / CLOCKS_PER_SEC;
+#endif
+}
+
+static void test_session_pending_native_short_recovery(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+    struct icom_network_audio_tx_token token;
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &token) == RIG_OK);
+    unsigned char pcm[16]; memset(pcm, 0x63, sizeof(pcm));
+    int accepted = 0;
+    for (int run = 0; run < 10; ++run)
+    {
+        struct pending_native_probe probe = {.hold_ms = 2};
+        struct icom_network_audio_tx_test_io io = {.context = &probe,
+            .inject_error = pending_native_inject};
+        struct icom_network_audio_pending packet;
+        TEST_ASSERT(icom_network_audio_tx_prepare(s, token, pcm, sizeof(pcm),
+            480 + 8 * run, 8, icom_network_now_ms() + 40, 0, &packet) == RIG_OK);
+        icom_network_session_test_tx_io(s, &io);
+        int64_t before = icom_network_now_ms();
+        int result = icom_network_audio_tx_send(s, &packet);
+        int64_t elapsed = icom_network_now_ms() - before;
+        icom_network_session_test_tx_io(s, NULL);
+        TEST_CHECK(result == 16 || result == -RIG_ETIMEOUT);
+        if (result == 16) { accepted += result; }
+        printf("pending_native_short,run=%d,result=%d,elapsed_ms=%lld,attempts=%d\n",
+               run, result, (long long)elapsed, probe.attempts);
+    }
+    double cpu = pending_process_cpu_ms();
+    int64_t before = icom_network_now_ms();
+    int attempts = 0;
+    for (int run = 0; run < 32; ++run)
+    {
+        struct pending_native_probe probe = {.hold_ms = 100};
+        struct icom_network_audio_tx_test_io io = {.context = &probe,
+            .inject_error = pending_native_inject};
+        struct icom_network_audio_pending packet;
+        TEST_ASSERT(icom_network_audio_tx_prepare(s, token, pcm, sizeof(pcm),
+            1000 + 8 * run, 8, icom_network_now_ms() + 40, 0, &packet) == RIG_OK);
+        icom_network_session_test_tx_io(s, &io);
+        icom_network_session_test_tx_wake(s);
+        TEST_CHECK(icom_network_audio_tx_send(s, &packet) == -RIG_ETIMEOUT);
+        icom_network_session_test_tx_io(s, NULL);
+        TEST_CHECK_(probe.attempts < 64, "stale wake caused %d attempts", probe.attempts);
+        attempts += probe.attempts;
+    }
+    printf("pending_native_cpu,calls=32,elapsed_ms=%lld,cpu_ms=%.3f,attempts=%d\n",
+        (long long)(icom_network_now_ms() - before), pending_process_cpu_ms() - cpu, attempts);
+    for (int i = 0; i < 100 && mock.audio_tx_bytes < accepted; ++i) { hl_usleep(1000); }
+    TEST_CHECK(mock.audio_tx_bytes == accepted);
+    icom_network_audio_tx_cancel(s, token);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
+struct pending_admission_race
+{
+    struct icom_network_session *session;
+    struct icom_network_audio_pending packet;
+    pthread_mutex_t lock;
+    pthread_cond_t condition;
+    int send_entered, cancel_entered, cancel_returned, release_send;
+    int attempts, accepted, send_result;
+};
+
+static int64_t pending_admission_now(void *context)
+{
+    (void)context;
+    return 1000;
+}
+
+static int pending_admission_send(void *context, const unsigned char *packet,
+        size_t length, int *error)
+{
+    struct pending_admission_race *race = context;
+    pthread_mutex_lock(&race->lock);
+    ++race->attempts;
+    TEST_CHECK(length == race->packet.length);
+    TEST_CHECK(memcmp(packet, race->packet.packet, length) == 0);
+    race->send_entered = 1;
+    pthread_cond_broadcast(&race->condition);
+    while (!race->release_send)
+        { pthread_cond_wait(&race->condition, &race->lock); }
+    TEST_CHECK(!race->cancel_returned);
+    ++race->accepted;
+    pthread_mutex_unlock(&race->lock);
+    *error = 0;
+    return (int)length;
+}
+
+static void *pending_admission_sender(void *context)
+{
+    struct pending_admission_race *race = context;
+    race->send_result = icom_network_audio_tx_send(race->session, &race->packet);
+    return NULL;
+}
+
+static void *pending_admission_cancel(void *context)
+{
+    struct pending_admission_race *race = context;
+    pthread_mutex_lock(&race->lock);
+    race->cancel_entered = 1;
+    pthread_cond_broadcast(&race->condition);
+    pthread_mutex_unlock(&race->lock);
+    icom_network_audio_tx_cancel(race->session, race->packet.token);
+    pthread_mutex_lock(&race->lock);
+    race->cancel_returned = 1;
+    pthread_cond_broadcast(&race->condition);
+    pthread_mutex_unlock(&race->lock);
+    return NULL;
+}
+
+static void test_session_pending_admission_wins_cancel_race(void)
+{
+    struct mock_server mock;
+    struct icom_network_session_config config;
+    mock_start(&mock);
+    capability_config(&config, &mock, "IC-7610");
+    config.tx_enable = 1;
+    struct icom_network_session *s = icom_network_session_alloc(&config);
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(icom_network_session_connect(s) == RIG_OK);
+    unsigned generation;
+    TEST_ASSERT(icom_network_audio_start(s, ICOM_NETWORK_AUDIO_TX, &generation) == RIG_OK);
+    struct icom_network_audio_tx_token token;
+    TEST_ASSERT(icom_network_audio_tx_begin(s, generation, &token) == RIG_OK);
+    struct pending_admission_race race = {.session = s};
+    pthread_mutex_init(&race.lock, NULL);
+    pthread_cond_init(&race.condition, NULL);
+    struct icom_network_audio_tx_test_io io = {
+        .context = &race, .now = pending_admission_now, .send = pending_admission_send
+    };
+    icom_network_session_test_tx_io(s, &io);
+    unsigned char pcm[16];
+    for (size_t i = 0; i < sizeof(pcm); ++i) { pcm[i] = (unsigned char)(0x50 + i); }
+    TEST_ASSERT(icom_network_audio_tx_prepare(s, token, pcm, sizeof(pcm),
+                480,8,1100,0,&race.packet) == RIG_OK);
+    uint16_t sequence = icom_network_get_le16(race.packet.packet + ICOM_NETWORK_OFF_SEQUENCE);
+    TEST_CHECK(memcmp(race.packet.packet + 0x18, pcm, sizeof(pcm)) == 0);
+    pthread_t sender, cancel;
+    TEST_ASSERT(pthread_create(&sender, NULL, pending_admission_sender, &race) == 0);
+    pthread_mutex_lock(&race.lock);
+    while (!race.send_entered) { pthread_cond_wait(&race.condition, &race.lock); }
+    pthread_mutex_unlock(&race.lock);
+    TEST_ASSERT(pthread_create(&cancel, NULL, pending_admission_cancel, &race) == 0);
+    pthread_mutex_lock(&race.lock);
+    while (!race.cancel_entered) { pthread_cond_wait(&race.condition, &race.lock); }
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 50000000L;
+    if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
+    int wait_result = 0;
+    while (!race.cancel_returned && wait_result == 0)
+        { wait_result = pthread_cond_timedwait(&race.condition, &race.lock, &until); }
+    TEST_CHECK(wait_result == ETIMEDOUT);
+    TEST_CHECK(!race.cancel_returned);
+    TEST_CHECK(race.attempts == 1 && race.accepted == 0);
+    race.release_send = 1;
+    pthread_cond_broadcast(&race.condition);
+    pthread_mutex_unlock(&race.lock);
+    pthread_join(sender, NULL);
+    pthread_join(cancel, NULL);
+    TEST_CHECK(race.send_result == 16);
+    TEST_CHECK(race.cancel_returned);
+    TEST_CHECK(race.packet.accepted && race.packet.admission_attempt_ms == 1000);
+    TEST_CHECK(race.attempts == 1 && race.accepted == 1);
+    /* Clock and later-sample deadline still allow replay; cancellation bars it. */
+    icom_network_session_test_tx_replay(s, sequence);
+    TEST_CHECK(race.attempts == 1 && race.accepted == 1);
+    TEST_CHECK(icom_network_audio_tx_send(s, &race.packet) == 16);
+    TEST_CHECK(race.attempts == 1 && race.accepted == 1);
+    struct icom_network_audio_pending next;
+    TEST_CHECK(icom_network_audio_tx_prepare(s, token, pcm, sizeof(pcm),
+                488,8,1100,0,&next) == -RIG_ENAVAIL);
+    icom_network_session_test_tx_io(s, NULL);
+    pthread_cond_destroy(&race.condition);
+    pthread_mutex_destroy(&race.lock);
+    icom_network_audio_stop(s, ICOM_NETWORK_AUDIO_TX, generation);
+    icom_network_session_free(s);
+    mock_stop(&mock);
+}
+
 static void audio_send_retry_case(int scenario)
 {
     struct mock_server mock;
@@ -2483,6 +3139,13 @@ void test_session_audio_users(void)
 
 TEST_LIST =
 {
+    { "pending_decisions", test_session_pending_decisions },
+    { "pending_admission_wins_cancel_race", test_session_pending_admission_wins_cancel_race },
+    { "pending_native_short_recovery", test_session_pending_native_short_recovery },
+    { "legacy_pending_stop_with_rx", test_session_legacy_pending_stop_with_rx },
+    { "pending_cancel_without_wake", test_session_pending_cancel_without_wake },
+    { "pending_legacy_drop_and_replacement", test_session_pending_legacy_drop_and_replacement },
+    { "pending_cancel_and_disconnect", test_session_pending_cancel_and_disconnect },
     { "audio_send_retries_preserve_datagrams", test_session_audio_send_retries_preserve_datagrams },
     { "audio_send_retry_deadline", test_session_audio_send_retry_deadline },
     { "audio_send_hard_error_is_immediate", test_session_audio_send_hard_error_is_immediate },

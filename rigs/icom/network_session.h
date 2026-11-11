@@ -258,4 +258,72 @@ int icom_network_audio_send(struct icom_network_session *s,
                             unsigned generation, const unsigned char *buf,
                             size_t length);
 
+/* A TX attempt is distinct from the transport connection that carries it. */
+struct icom_network_audio_tx_token
+{
+    unsigned connection;
+    uint64_t serial;
+};
+
+/* Owned by one TX worker until admission, expiry, or cancellation. */
+struct icom_network_audio_pending
+{
+    struct icom_network_audio_tx_token token;
+    unsigned char packet[1500];
+    size_t length;
+    size_t payload_length;
+    uint64_t first_frame;
+    uint64_t frame_count;
+    int64_t deadline_ms;
+    int64_t admission_attempt_ms;
+    int accepted;
+    int retain_on_timeout;
+    int finished;
+    int result;
+    int test_skip;
+    int test_drop;
+};
+
+int icom_network_audio_tx_begin(struct icom_network_session *s,
+        unsigned connection, struct icom_network_audio_tx_token *token);
+int icom_network_audio_tx_prepare(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, const unsigned char *buf,
+        size_t length, uint64_t first_frame, uint64_t frame_count,
+        int64_t deadline_ms, int retain_on_timeout,
+        struct icom_network_audio_pending *pending);
+/* Retry the existing packet with the corrected local 10 ms retry bound. */
+int icom_network_audio_tx_send(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending);
+/* An explicit audio deadline may replace the local cap after calibration. */
+int icom_network_audio_tx_send_until(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending, int use_audio_deadline);
+int icom_network_audio_tx_wait(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, int64_t until_ms);
+/* Returns after final admission is barred; takes no stream or transport lock. */
+void icom_network_audio_tx_cancel(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token);
+
+struct rig_stream;
+void icom_network_test_tx_hook(struct rig_stream *stream,
+        void (*hook)(void *, uint64_t), void *context);
+
+/* Configure these fixtures only while the producer is idle. */
+struct icom_network_audio_tx_test_io
+{
+    void *context;
+    int64_t (*now)(void *context);
+    int (*inject_error)(void *context, const unsigned char *packet, size_t length);
+    int (*send)(void *context, const unsigned char *packet, size_t length, int *error);
+    void (*wait)(void *context, int writable, int64_t until_ms);
+};
+void icom_network_session_test_tx_io(struct icom_network_session *s,
+        const struct icom_network_audio_tx_test_io *io);
+void icom_network_session_test_tx_wake(struct icom_network_session *s);
+void icom_network_session_test_tx_suppress_wake(struct icom_network_session *s,
+        int suppress);
+void icom_network_session_test_tx_wait_hook(struct icom_network_session *s,
+        void (*hook)(void *), void *context);
+void icom_network_session_test_tx_replay(struct icom_network_session *s,
+        uint16_t sequence);
+
 #endif /* _ICOM_NETWORK_SESSION_H */

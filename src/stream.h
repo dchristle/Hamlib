@@ -104,6 +104,9 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Called under ringbuf.lock before terminal state becomes observable;
+     * must not wait for backend I/O or acquire a transport lifetime lock. */
+    void (*cancel)(struct rig_stream *stream);
     HAMLIB_ATOMIC int
     gap_count;        /* Radio-side packet gaps detected by backend */
 
