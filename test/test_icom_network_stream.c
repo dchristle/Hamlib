@@ -1497,17 +1497,18 @@ static void check_tx_reopen_discards_replay_history(int lead_ms)
                             RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &rx) == RIG_OK);
     TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
                             RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
-    int16_t frame[960] = { 1 };
+    /* Leave the last packet useful while the mock requests its replay. */
+    int16_t frame[4800] = { 1 };
     size_t written = 0;
     TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
                                20, NULL) == RIG_OK);
     TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
-    for (int i = 0; i < 100 && mock.audio_tx_bytes < 1920; ++i) { usleep(1000); }
-    TEST_ASSERT(mock.audio_tx_bytes == 1920);
+    for (int i = 0; i < 100 && mock.audio_tx_bytes < (int)sizeof(frame); ++i) { usleep(1000); }
+    TEST_ASSERT(mock.audio_tx_bytes == (int)sizeof(frame));
     uint16_t sequence = (uint16_t)mock.audio_tx_sequence;
     mock_request_audio_replay(&mock, sequence);
-    for (int i = 0; i < 100 && mock.audio_tx_bytes == 1920; ++i) { usleep(1000); }
-    TEST_ASSERT(mock.audio_tx_bytes > 1920);
+    for (int i = 0; i < 100 && mock.audio_tx_bytes == (int)sizeof(frame); ++i) { usleep(1000); }
+    TEST_ASSERT(mock.audio_tx_bytes > (int)sizeof(frame));
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
                             RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
