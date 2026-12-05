@@ -131,7 +131,7 @@ Levels map onto the radio's slice and transmit objects:
 Functions: `MUTE`, `SQL`, `NR`, `NB`, `ANL` (wideband blanker), `ANF`, `APF`,
 `LOCK`, `RIT`, `XIT`, `DIVERSITY`, `VOX`, `COMP`, `FBKIN`, `MON`, `TUNER`.
 
-Antennas map `RIG_ANT_1..4` to `ANT1`, `ANT2`, `RX_A`, `XVTA`. `set_ant` moves
+Antennas map `RIG_ANT_1..6` to `ANT1`, `ANT2`, `RX_A`, `XVTA`, `RX_B`, `XVTB`. `set_ant` moves
 the receive antenna always and the transmit antenna only when the radio lists
 the port in `tx_ant_list`, so a receive-only port can never become the
 transmit antenna.
