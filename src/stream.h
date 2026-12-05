@@ -167,6 +167,10 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    size_t pending_eob_bytes;       /* Remaining suffix bytes from a partial
+                                     * PCM write carrying EOB */
+    int tx_eob_tail_armed;          /* Trailing EOB awaits rate-conv finish */
+    uint64_t tx_eob_tail_index;     /* Current sample_index of that EOB */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
      * Bounded, drop-oldest; consumers block on write_event_available. */

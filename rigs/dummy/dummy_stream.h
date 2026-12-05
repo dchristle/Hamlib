@@ -61,6 +61,11 @@ struct dummy_stream_state
     long synth_gap;                 /* RX: inject one gap of N samples */
     int burst_ptt;                  /* TX: SOB/EOB keys PTT (from caps) */
     uint64_t tx_consumed;           /* TX: frames consumed by the scheduler */
+    int tx_ptt_keyed;               /* TX: an SOB keyed PTT that no EOB has
+                                     * released; close reads it after the
+                                     * join */
+    int tx_target_pending;          /* TX: target popped into next, protected by
+                                     * stream->ringbuf.lock */
 
     /* Loopback channel/rate adaptation between the TX peer's native side
      * and this RX stream's native side, seam-free across frames (stateful
@@ -71,8 +76,9 @@ struct dummy_stream_state
     int lc_dst_rate, lc_dst_ch;
 };
 
-/* Backend stream_open / stream_close hooks */
+/* Backend stream_open / stream_close / stream_drain hooks */
 int dummy_stream_open(RIG *rig, struct rig_stream *stream);
 int dummy_stream_close(RIG *rig, struct rig_stream *stream);
+int dummy_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms);
 
 #endif /* HAMLIB_DUMMY_STREAM_H */

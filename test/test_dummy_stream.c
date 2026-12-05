@@ -3073,6 +3073,167 @@ void test_future_eob_waits_for_pending_conversion(void)
 }
 
 
+/* An S16 mono 48 kHz audio TX stream on the dummy, which declares
+ * BURST_PTT. */
+static rig_stream_t *open_dummy_tx(RIG *rig)
+{
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    rig_stream_t *stream = NULL;
+
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_TX;
+    config->format = RIG_STREAM_FORMAT_PCM_S16;
+    config->sample_rate = 48000;
+    config->channels = 1;
+    TEST_ASSERT(rig_stream_open(rig, config, &stream) == RIG_OK);
+    rig_stream_config_free(config);
+
+    return stream;
+}
+
+
+/* One write carrying SOB and EOB is a whole burst: PTT stays keyed while its
+ * samples play out. EOB used to bind to the write's first sample, the same
+ * position as SOB, so the burst keyed and unkeyed before any of it played.
+ * The burst fits the default 250 ms ring, so none of it is overwritten. */
+void test_single_write_burst_stays_keyed(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_dummy_tx(rig);
+
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
+
+    static int16_t buf[9600];       /* 200 ms */
+    size_t written = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, sizeof(buf), &written,
+                                 100, &winfo) == RIG_OK);
+
+    ptt_t ptt = RIG_PTT_OFF;
+    int keyed = 0;
+
+    for (int i = 0; i < 50 && !keyed; i++)
+    {
+        struct timespec ts = { 0, 10000000L };  /* 10 ms */
+        nanosleep(&ts, NULL);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+        keyed = ptt != RIG_PTT_OFF;
+    }
+
+    TEST_CHECK_(keyed, "PTT never seen keyed during a 200 ms burst");
+
+    int unkeyed = 0;
+
+    for (int i = 0; i < 150 && !unkeyed; i++)
+    {
+        struct timespec ts = { 0, 20000000L };  /* 20 ms */
+        nanosleep(&ts, NULL);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+        unkeyed = ptt == RIG_PTT_OFF;
+    }
+
+    TEST_CHECK_(unkeyed, "PTT never released after the burst");
+
+    /* The dummy plays out in real time, so the release cannot come before
+     * the burst's 200 ms have been consumed. */
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long played_ms = (end.tv_sec - start.tv_sec) * 1000
+                     + (end.tv_nsec - start.tv_nsec) / 1000000;
+    TEST_CHECK_(played_ms >= 180, "released %ld ms into a 200 ms burst",
+                played_ms);
+
+    rig_stream_close(rig, stream);
+    close_dummy(rig);
+}
+
+
+/* Closing the stream while a timed burst waits for its start cancels it; the
+ * wait used to end on the close and fall through to keying. */
+void test_cancelled_timed_burst_never_keys(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_dummy_tx(rig);
+
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.time_valid = 1;
+    stream_time_now(&winfo.seconds, &winfo.picoseconds);
+    winfo.seconds += 2;
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+
+    int16_t buf[480];
+    memset(buf, 0, sizeof(buf));
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, sizeof(buf), &written,
+                                 100, &winfo) == RIG_OK);
+
+    /* Watched before the close as well as after: close releases a keyed
+     * PTT, so a burst that keyed at once would read off afterwards. */
+    ptt_t ptt = RIG_PTT_OFF;
+    int keyed = 0;
+
+    for (int i = 0; i < 20 && !keyed; i++)
+    {
+        struct timespec ts = { 0, 10000000L };  /* 10 ms */
+        nanosleep(&ts, NULL);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+        keyed = ptt != RIG_PTT_OFF;
+    }
+
+    TEST_CHECK_(!keyed, "a burst scheduled 2 s ahead keyed at once");
+
+    rig_stream_close(rig, stream);
+
+    ptt = RIG_PTT_ON;
+    rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    TEST_CHECK_(ptt == RIG_PTT_OFF, "a cancelled burst keyed PTT");
+
+    close_dummy(rig);
+}
+
+
+/* A stream closed mid-burst, before any EOB, releases the PTT it keyed. */
+void test_closing_mid_burst_unkeys(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_dummy_tx(rig);
+
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+
+    static int16_t buf[9600];       /* 200 ms */
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, sizeof(buf), &written,
+                                 100, &winfo) == RIG_OK);
+
+    ptt_t ptt = RIG_PTT_OFF;
+
+    for (int i = 0; i < 50 && ptt == RIG_PTT_OFF; i++)
+    {
+        struct timespec ts = { 0, 10000000L };  /* 10 ms */
+        nanosleep(&ts, NULL);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_CHECK_(ptt != RIG_PTT_OFF, "SOB never keyed PTT");
+
+    rig_stream_close(rig, stream);
+
+    rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    TEST_CHECK_(ptt == RIG_PTT_OFF, "closing mid-burst left PTT keyed");
+
+    close_dummy(rig);
+}
+
+
 void test_timed_tx_horizon_rejected(void)
 {
     RIG *rig = open_dummy();
@@ -3425,7 +3586,7 @@ void test_resample_quality_open(void)
     token_t tok = rig_token_lookup(rig, "stream_resample_quality");
     TEST_CHECK(tok != 0);
 
-    static const char *levels[] = { "best", "medium", "fast", NULL };
+    static const char *levels[] = { "BEST", "MEDIUM", "FAST", NULL };
 
     for (int i = 0; levels[i] != NULL; i++)
     {
@@ -3529,6 +3690,56 @@ void test_iq_upsample_rejected(void)
 }
 
 
+/* Codec loopback has no TX target consumer thread; draining after queuing an
+ * EOB target must still complete promptly once the ring empties. */
+void test_codec_tx_drain_does_not_hang_with_eob(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+
+    token_t tok = rig_token_lookup(rig, "stream_mode");
+    TEST_ASSERT(tok != 0);
+    TEST_ASSERT(rig_set_conf(rig, tok, "loopback") == RIG_OK);
+
+    rig_stream_t *tx = NULL, *rx = NULL;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_OPUS;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK && tx != NULL);
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_RX;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &rx) == RIG_OK && rx != NULL);
+    rig_stream_config_free(cfg);
+
+    uint8_t frame[32];
+    memset(frame, 0x5A, sizeof(frame));
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.codec_frame_samples = 480;
+    winfo.flags = RIG_STREAM_TIME_FLAG_EOB;
+
+    size_t written = 0;
+    TEST_CHECK(rig_stream_write(rig, tx, frame, sizeof(frame), &written,
+                                500, &winfo) == RIG_OK);
+    TEST_CHECK(written == sizeof(frame));
+
+    uint8_t out[256];
+    size_t nread = 0;
+    TEST_CHECK(rig_stream_read(rig, rx, out, sizeof(out), &nread,
+                               1000, NULL) == RIG_OK);
+    TEST_CHECK(nread == sizeof(frame));
+    TEST_CHECK(rig_stream_drain(rig, tx, 200) == RIG_OK);
+
+    rig_stream_close(rig, rx);
+    rig_stream_close(rig, tx);
+    close_dummy(rig);
+}
+
+
 TEST_LIST =
 {
     { "caps_query",                   test_caps_query },
@@ -3546,6 +3757,7 @@ TEST_LIST =
     { "require_native_per_stage",     test_require_native_per_stage },
     { "codec_rx_frame_sequence",      test_codec_rx_frame_sequence },
     { "codec_loopback_roundtrip",     test_codec_loopback_roundtrip },
+    { "codec_tx_drain_does_not_hang_with_eob", test_codec_tx_drain_does_not_hang_with_eob },
 #ifdef HAVE_SAMPLERATE
     { "resample_quality_open",        test_resample_quality_open },
     { "audio_rx_tone_resampled",      test_audio_rx_tone_resampled },
@@ -3589,5 +3801,8 @@ TEST_LIST =
     { "timed_tx_rechecks_target_after_wait", test_timed_tx_rechecks_target_after_wait },
     { "future_eob_waits_for_pending_conversion", test_future_eob_waits_for_pending_conversion },
     { "timed_tx_horizon_rejected",             test_timed_tx_horizon_rejected },
+    { "single_write_burst_stays_keyed",        test_single_write_burst_stays_keyed },
+    { "cancelled_timed_burst_never_keys",      test_cancelled_timed_burst_never_keys },
+    { "closing_mid_burst_unkeys",              test_closing_mid_burst_unkeys },
     { NULL, NULL }
 };

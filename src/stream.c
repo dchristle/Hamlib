@@ -2076,7 +2076,9 @@ out:
 /* rig_stream_write                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Validate a target before accepting its samples or publishing metadata. */
+/* Validate a burst target before accepting its samples or publishing metadata.
+ * EOB is left out here: it ends the burst after this write's accepted samples,
+ * so stream_bind_eob_target() places it once the write completes. */
 static int stream_prepare_tx_target(rig_stream_t *stream,
                                     const struct rig_stream_write_info *info,
                                     struct rig_stream_tx_target *target)
@@ -2113,7 +2115,7 @@ static int stream_prepare_tx_target(rig_stream_t *stream,
     }
 
     memset(target, 0, sizeof(*target));
-    target->flags = info->flags;
+    target->flags = info->flags & ~RIG_STREAM_TIME_FLAG_EOB;
 
     if (info->time_valid)
     {
@@ -2137,6 +2139,45 @@ static size_t conv_tx_ring_sink_locked(void *ctx, const void *buf, size_t len)
     struct rig_stream *s = ctx;
     return stream_ringbuf_write_bounded_locked(&s->ringbuf, buf, len,
             s->frame_bytes);
+}
+
+static size_t conv_tx_finish_ring_sink(void *ctx, const void *buf, size_t len)
+{
+    struct rig_stream *s = ctx;
+
+    pthread_mutex_lock(&s->ringbuf.lock);
+    size_t written = stream_ringbuf_write_bounded_locked(&s->ringbuf, buf, len,
+                                                         s->frame_bytes);
+
+    if (s->tx_eob_tail_armed && s->frame_bytes > 0)
+    {
+        uint64_t new_end = s->ringbuf.write_total / (uint64_t)s->frame_bytes
+                           + s->skipped_samples
+                           + (len - written) / (uint64_t)s->frame_bytes;
+
+        if (new_end > s->tx_eob_tail_index)
+        {
+            int oldest = (s->tx_target_head + RIG_STREAM_TX_TARGET_DEPTH
+                          - s->tx_target_count) % RIG_STREAM_TX_TARGET_DEPTH;
+
+            for (int i = s->tx_target_count - 1; i >= 0; i--)
+            {
+                int idx = (oldest + i) % RIG_STREAM_TX_TARGET_DEPTH;
+
+                if ((s->tx_targets[idx].flags & RIG_STREAM_TIME_FLAG_EOB)
+                        && s->tx_targets[idx].sample_index == s->tx_eob_tail_index)
+                {
+                    s->tx_targets[idx].sample_index = new_end;
+                    break;
+                }
+            }
+
+            s->tx_eob_tail_index = new_end;
+        }
+    }
+
+    pthread_mutex_unlock(&s->ringbuf.lock);
+    return written;
 }
 
 /* Remaining time on the original call budget, including converter contention. */
@@ -2227,6 +2268,8 @@ static void stream_end_conversion(struct rig_stream *stream, int finished)
     if (finished)
     {
         stream->tx_draining = 0;
+        stream->tx_eob_tail_armed = 0;
+        stream->pending_eob_bytes = 0;
         stream->drained_segments++;
     }
 
@@ -2381,6 +2424,48 @@ out:
     return ret;
 }
 
+
+/* Bind EOB to the producer index after the last sample the write accepted, so
+ * the backend unkeys only once everything ahead of it has been sent. */
+static void stream_bind_eob_target(rig_stream_t *stream)
+{
+    struct rig_stream_tx_target target;
+
+    memset(&target, 0, sizeof(target));
+    target.flags = RIG_STREAM_TIME_FLAG_EOB;
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+
+    if (stream->is_codec)
+    {
+        target.sample_index = stream->codec_pos;
+        stream->tx_eob_tail_armed = 0;
+    }
+    else
+    {
+        target.sample_index = (stream->frame_bytes > 0
+                               ? stream->ringbuf.write_total
+                                 / (uint64_t)stream->frame_bytes
+                               : 0)
+                              + stream->skipped_samples
+                              + stream_conv_pending_frames(stream->conv);
+
+        if (stream->conv && (stream->conversions & RIG_STREAM_CONV_RATE))
+        {
+            stream->tx_eob_tail_armed = 1;
+            stream->tx_eob_tail_index = target.sample_index;
+        }
+        else
+        {
+            stream->tx_eob_tail_armed = 0;
+        }
+    }
+
+    stream->pending_eob_bytes = 0;
+    stream_push_tx_target_locked(stream, &target);
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+}
+
 int HAMLIB_API rig_stream_write(RIG *rig,
                                 rig_stream_t *stream,
                                 const void *buffer,
@@ -2407,6 +2492,7 @@ int HAMLIB_API rig_stream_write(RIG *rig,
 
     int ret = RIG_OK;
     int owner = 0;
+    int bind_eob = 0;
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -2445,10 +2531,12 @@ int HAMLIB_API rig_stream_write(RIG *rig,
     }
 
     struct rig_stream_tx_target target;
+    int have_target = 0;
 
-    int have_target = info && (info->time_valid || info->flags);
-
-    if (have_target)
+    /* A burst binds to producer indices: the scheduled time and SOB to the
+     * first sample of this write, EOB to the sample after its last. One write
+     * carrying both keys before its first sample and unkeys after its last. */
+    if (info && (info->time_valid || info->flags))
     {
         ret = stream_prepare_tx_target(stream, info, &target);
 
@@ -2456,17 +2544,22 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         {
             goto out;
         }
+
+        have_target = info->time_valid
+                      || ((info->flags & ~RIG_STREAM_TIME_FLAG_EOB) != 0);
+        bind_eob = (info->flags & RIG_STREAM_TIME_FLAG_EOB) != 0;
     }
 
     if (stream->is_codec)
     {
-        if (buffer_size == 0 && have_target && info->codec_frame_samples == 0)
+        if (buffer_size == 0 && (have_target || bind_eob)
+                && info->codec_frame_samples == 0)
         {
             pthread_mutex_lock(&stream->ringbuf.lock);
             ret = stream->ringbuf.closing ? -RIG_ENAVAIL
                   : stream->ringbuf.failed ? -RIG_EIO : RIG_OK;
 
-            if (ret == RIG_OK)
+            if (ret == RIG_OK && have_target)
             {
                 target.sample_index = stream->codec_pos;
                 stream_push_tx_target_locked(stream, &target);
@@ -2520,6 +2613,52 @@ int HAMLIB_API rig_stream_write(RIG *rig,
                            &start, timeout_ms, &target, have_target);
 
 out:
+    if (!stream->is_codec && buffer_size > 0 && *bytes_written > 0)
+    {
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        stream->tx_eob_tail_armed = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+    }
+
+    /* Placed after a completed or failed-partial write, or a zero-length EOB
+     * write. On a successful partial PCM prefix write, remember the remaining
+     * suffix byte count so retrying the suffix without repeating metadata
+     * still lands EOB after the last sample. */
+    if (bind_eob)
+    {
+        if ((buffer_size == 0 && ret == RIG_OK)
+                || (buffer_size > 0
+                    && (*bytes_written == buffer_size
+                        || (ret != RIG_OK && *bytes_written > 0))))
+        {
+            stream_bind_eob_target(stream);
+        }
+        else if (!stream->is_codec && buffer_size > 0
+                 && ret == RIG_OK && *bytes_written > 0
+                 && *bytes_written < buffer_size)
+        {
+            stream->pending_eob_bytes = buffer_size - *bytes_written;
+        }
+    }
+    else if (!stream->is_codec && stream->pending_eob_bytes > 0)
+    {
+        if (buffer_size > 0 && *bytes_written > 0)
+        {
+            if (*bytes_written >= stream->pending_eob_bytes || ret != RIG_OK)
+            {
+                stream_bind_eob_target(stream);
+            }
+            else
+            {
+                stream->pending_eob_bytes -= *bytes_written;
+            }
+        }
+        else if (ret != RIG_OK && ret != -RIG_ETIMEOUT)
+        {
+            stream_bind_eob_target(stream);
+        }
+    }
+
     if (owner) { stream_end_conversion(stream, 0); }
 
     stream_guard_leave(rig, stream);
@@ -2595,7 +2734,7 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
             }
 
             int pending = end_segment
-                          ? stream_conv_finish(stream->conv, conv_tx_ring_sink, stream)
+                          ? stream_conv_finish(stream->conv, conv_tx_finish_ring_sink, stream)
                           : stream_conv_flush_pending(stream->conv, conv_tx_ring_sink, stream);
 
             if (pending < 0)
@@ -2623,6 +2762,12 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
     {
         stream_end_conversion(stream, 0);
         owner = 0;
+    }
+
+    if (stream_type_is_tx(stream->type) && !stream->is_codec
+            && stream->pending_eob_bytes > 0)
+    {
+        stream_bind_eob_target(stream);
     }
 
     if (rig->caps->stream_drain)
@@ -3328,6 +3473,14 @@ int HAMLIB_API rig_stream_pause(RIG *rig, rig_stream_t *stream)
     if (ret == RIG_OK)
     {
         stream->paused = 1;
+
+        /* A reader already inside the timed wait would otherwise sit there
+         * until it expired and then charge the timeout as an underrun, which
+         * would describe the pause rather than any loss of data. */
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        stream->ringbuf.paused = 1;
+        pthread_cond_broadcast(&stream->ringbuf.data_available);
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
@@ -3358,6 +3511,10 @@ int HAMLIB_API rig_stream_resume(RIG *rig, rig_stream_t *stream)
     if (ret == RIG_OK)
     {
         stream->paused = 0;
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        stream->ringbuf.paused = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     stream_guard_leave(rig, stream);
