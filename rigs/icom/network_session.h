@@ -48,8 +48,8 @@ struct icom_network_session_config
     char     client_name[17];  /* client name reported to the radio */
     char     radio_name[33];   /* this model's own name; the fallback selector
                                   and the cross-check for a mismatch warning */
-    /* Milliseconds of silence from the radio before the session is treated as
-     * lost. 0 disables the check, leaving loss to surface as command timeouts. */
+    /* Radio-silence budget for session loss, also used by TX for consecutive
+     * frames with local send loss. 0 disables both checks. */
     int      liveness_timeout_ms;
     int      auto_reconnect;   /* re-establish a lost session in the background */
     int      radio_index;      /* index into the advertised radio list,
@@ -142,8 +142,8 @@ void icom_network_session_audio_stats(const struct icom_network_session *s,
 
 /* Test seam: report err (an errno, or a WSA error on Windows) against one of
  * the session's sockets, exactly as a failing send or receive would, filter
- * included. A momentary error changes nothing; a hard one makes sends on that
- * socket fail at once, and silence after it is reported as SOCKET_ERROR rather
+ * included. A momentary error changes nothing; a hard one makes CI-V sends
+ * fail at once, and silence after it is reported as SOCKET_ERROR rather
  * than LINK_TIMEOUT. Needed because not every system produces a real one --
  * Windows does not report a refused local port -- so this is the only way to
  * exercise those paths everywhere. Nothing in the library calls it. */
@@ -153,6 +153,16 @@ void icom_network_session_audio_stats(const struct icom_network_session *s,
  * check it against a clock they control. */
 int icom_network_session_audio_wait_ms(const struct stream_reorder *r,
                                        int64_t now_ms, int64_t period_ms);
+
+/* Inject errors into the next count audio datagram send attempts; return the
+ * previous remaining count. Configure only while the test producer is idle. */
+int icom_network_session_test_fail_audio_sends(struct icom_network_session *s,
+        int err, int count);
+
+/* Fail every attempt of one audio datagram after skipping skip_packets.
+ * Configure only while the test producer is idle. */
+void icom_network_session_test_fail_audio_packet(struct icom_network_session *s,
+        int err, int skip_packets);
 
 void icom_network_session_test_fail_socket(struct icom_network_session *s,
         enum icom_network_socket_role role, int err);
@@ -241,8 +251,82 @@ int icom_network_audio_recv(struct icom_network_session *s,
                             unsigned generation, unsigned char *buf,
                             size_t buffer_length, int timeout_ms,
                             struct icom_network_audio_loss *loss);
+/* Returns payload bytes on submission, -RIG_ETIMEOUT for a datagram whose
+ * transient local retries expired, or another error for terminal failure.
+ * A timed-out datagram retains its sequence and may still be retransmitted. */
 int icom_network_audio_send(struct icom_network_session *s,
                             unsigned generation, const unsigned char *buf,
                             size_t length);
+
+/* A TX attempt is distinct from the transport connection that carries it. */
+struct icom_network_audio_tx_token
+{
+    unsigned connection;
+    uint64_t serial;
+};
+
+/* Owned by one TX worker until admission, expiry, or cancellation. */
+struct icom_network_audio_pending
+{
+    struct icom_network_audio_tx_token token;
+    unsigned char packet[1500];
+    size_t length;
+    size_t payload_length;
+    uint64_t first_frame;
+    uint64_t frame_count;
+    int64_t deadline_ms;
+    int64_t admission_attempt_ms;
+    int accepted;
+    int retain_on_timeout;
+    int finished;
+    int result;
+    int test_skip;
+    int test_drop;
+};
+
+/* Join the flow and claim a fresh TX lifetime before another opener can run. */
+int icom_network_audio_tx_start(struct icom_network_session *s,
+        unsigned *generation, struct icom_network_audio_tx_token *token);
+int icom_network_audio_tx_begin(struct icom_network_session *s,
+        unsigned connection, struct icom_network_audio_tx_token *token);
+int icom_network_audio_tx_prepare(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, const unsigned char *buf,
+        size_t length, uint64_t first_frame, uint64_t frame_count,
+        int64_t deadline_ms, int retain_on_timeout,
+        struct icom_network_audio_pending *pending);
+/* Retry the existing packet with the corrected local 10 ms retry bound. */
+int icom_network_audio_tx_send(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending);
+/* An explicit audio deadline may replace the local cap after calibration. */
+int icom_network_audio_tx_send_until(struct icom_network_session *s,
+        struct icom_network_audio_pending *pending, int use_audio_deadline);
+int icom_network_audio_tx_wait(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token, int64_t until_ms);
+/* Returns after final admission is barred; takes no stream or transport lock. */
+void icom_network_audio_tx_cancel(struct icom_network_session *s,
+        struct icom_network_audio_tx_token token);
+
+struct rig_stream;
+void icom_network_test_tx_hook(struct rig_stream *stream,
+        void (*hook)(void *, uint64_t), void *context);
+
+/* Configure these fixtures only while the producer is idle. */
+struct icom_network_audio_tx_test_io
+{
+    void *context;
+    int64_t (*now)(void *context);
+    int (*inject_error)(void *context, const unsigned char *packet, size_t length);
+    int (*send)(void *context, const unsigned char *packet, size_t length, int *error);
+    void (*wait)(void *context, int writable, int64_t until_ms);
+};
+void icom_network_session_test_tx_io(struct icom_network_session *s,
+        const struct icom_network_audio_tx_test_io *io);
+void icom_network_session_test_tx_wake(struct icom_network_session *s);
+void icom_network_session_test_tx_suppress_wake(struct icom_network_session *s,
+        int suppress);
+void icom_network_session_test_tx_wait_hook(struct icom_network_session *s,
+        void (*hook)(void *), void *context);
+void icom_network_session_test_tx_replay(struct icom_network_session *s,
+        uint16_t sequence);
 
 #endif /* _ICOM_NETWORK_SESSION_H */

@@ -41,6 +41,8 @@ struct icom_network_txentry
     uint16_t sequence;
     int      valid;
     int64_t  ts_ms;
+    uint64_t tx_serial;  /* 0 for packets without a TX owner */
+    int64_t deadline_ms; /* 0 for packets without a playout deadline */
     size_t   length;
     uint8_t  data[ICOM_NETWORK_SEQBUF_PKTMAX];
 };
@@ -59,9 +61,9 @@ int icom_network_txbuf_add(struct icom_network_txbuf *tb, uint16_t sequence,
                            const uint8_t *data, size_t length, int64_t now_ms);
 
 /* Next stored packet, oldest first, with sequence in [first, last] modulo 2^16
- * (*cursor starts at 0); returns its bytes (and sets *length) or NULL. */
-const uint8_t *icom_network_txbuf_next_in_range(struct icom_network_txbuf *tb,
-        uint16_t first, uint16_t last, size_t *cursor, size_t *length);
+ * (*cursor starts at 0); returns the entry or NULL. */
+struct icom_network_txentry *icom_network_txbuf_next_in_range(struct icom_network_txbuf *tb,
+        uint16_t first, uint16_t last, size_t *cursor);
 
 /* Invalidate entries older than purge_ms. */
 void icom_network_txbuf_purge(struct icom_network_txbuf *tb, int64_t now_ms,

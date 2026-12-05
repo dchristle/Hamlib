@@ -33,6 +33,7 @@
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
 #include "../src/stream_proto.h"
+#include "network_proto.h"
 
 #define MOCK_SERVER_ID 0xA1A2A3A4u
 
@@ -142,8 +143,8 @@ struct mock_server
     HAMLIB_ATOMIC int civ_idle_ms;
     int64_t civ_last_idle_ms;
     HAMLIB_ATOMIC int civ_retransmit_requests;  /* requests on the CI-V socket */
-    /* Reply with a frame of this many bytes instead of the canned one
-     * (0 = canned), to give the packet any total length. */
+    /* Override command-aware replies with a frame of this many bytes
+     * (0 = normal reply), to give the packet any total length. */
     HAMLIB_ATOMIC int civ_reply_length;
     /* Send each CI-V reply twice with the same sequence number. */
     HAMLIB_ATOMIC int civ_duplicate_reply;
@@ -165,6 +166,18 @@ struct mock_server
     HAMLIB_ATOMIC int close_civ;
     /* Datagrams received on any socket, silent or not. */
     HAMLIB_ATOMIC int rx_packets;
+    HAMLIB_ATOMIC int audio_tx_bytes;
+    HAMLIB_ATOMIC int audio_tx_sequence;
+    uint8_t audio_tx_prefix[32];
+    HAMLIB_ATOMIC int audio_tx_packets;
+    HAMLIB_ATOMIC int audio_tx_sequences[16];
+    HAMLIB_ATOMIC int audio_idle_count;
+    HAMLIB_ATOMIC int audio_idle_sequence;
+    HAMLIB_ATOMIC int ask_audio_retransmit;
+    HAMLIB_ATOMIC int audio_retransmit_sequence;
+    /* First two client TX packets, indexed by their audio send sequence. */
+    uint8_t tx_audio[2][ICOM_NETWORK_AUDIO_MAX_PAYLOAD];
+    HAMLIB_ATOMIC size_t tx_audio_length[2];
 
     /* Scripted audio. Setting audio_script_go sends audio_script_count data
      * packets, in the order listed, with the sequence numbers in audio_script;
@@ -197,5 +210,6 @@ extern const uint8_t mock_audio[16];
 uint16_t bind_ephemeral(int *out_fd);
 void mock_start(struct mock_server *m);
 void mock_stop(struct mock_server *m);
+void mock_request_audio_replay(struct mock_server *m, uint16_t sequence);
 
 #endif /* _ICOM_NETWORK_MOCK_H */

@@ -258,6 +258,22 @@ static void mock_send_unsolicited(struct mock_server *m)
         }
     }
 
+    if (m->audio_peer_length > 0 && m->ask_audio_retransmit)
+    {
+        uint16_t want = (uint16_t)m->audio_retransmit_sequence;
+
+        pl = icom_network_packet_build_retransmit(packet, sizeof(packet),
+            &want, 1, MOCK_SERVER_ID, m->audio_client_id);
+        m->ask_audio_retransmit = 0;
+
+        if (pl > 0)
+        {
+            mock_sendto(m->audio_fd, packet, pl, 0,
+                        (struct sockaddr *)&m->audio_peer,
+                        m->audio_peer_length);
+        }
+    }
+
     if (m->announce_disconnect && m->ctrl_peer_length > 0)
     {
         uint8_t st[0x50];
@@ -431,26 +447,63 @@ static void mock_civ_stream_open(struct mock_server *m, struct sockaddr_in *from
 }
 
 /* Answer a CI-V command, optionally preceded by an unsolicited spectrum frame
- * and/or a sequence jump, both of which a test can ask for. Only a frequency
- * read gets data; anything else gets a NAK, as from a radio that refuses it,
- * so the backend does not wait out its timeout on each command it sends. */
-static void mock_reply_civ(struct mock_server *m, const uint8_t *buf, int n,
-                           struct sockaddr_in *from, socklen_t from_length,
-                           uint32_t cli)
+ * and/or a sequence jump, both of which a test can ask for. */
+static void mock_reply_civ(struct mock_server *m, struct sockaddr_in *from,
+                           socklen_t from_length, uint32_t cli,
+                           const struct icom_network_packet_civ *request)
 {
     uint8_t packet[600];
     uint8_t frame[512];
-    struct icom_network_packet_civ civ;
-    const uint8_t *reply = mock_nak;
-    size_t reply_length = sizeof(mock_nak);
+    const uint8_t *reply = frame;
+    size_t reply_length = 6;
     int pl;
+    const uint8_t *command = request->data;
+    size_t command_length = request->payload_length;
 
-    /* FE FE <to> <from> <cmd> ... FD */
-    if (icom_network_packet_parse_civ(buf, (size_t)n, &civ) == RIG_OK
-            && civ.payload_length > 5 && civ.data[4] == C_RD_FREQ)
+    if (command_length < 6 || command[0] != 0xfe || command[1] != 0xfe
+            || command[command_length - 1] != 0xfd)
     {
-        reply = mock_freq_resp;
+        return;
+    }
+
+    frame[0] = frame[1] = 0xfe;
+    frame[2] = command[3];
+    frame[3] = command[2];
+    frame[4] = 0xfa;  /* Unsupported commands receive a CI-V NAK. */
+    frame[5] = 0xfd;
+
+    if (command_length == 6 && command[4] == 0x03)
+    {
+        memcpy(frame + 4, mock_freq_resp + 4, sizeof(mock_freq_resp) - 4);
         reply_length = sizeof(mock_freq_resp);
+    }
+    else if (command_length == 7)
+    {
+        if (command[4] == 0x25 && command[5] <= 1)
+        {
+            frame[4] = command[4];
+            frame[5] = command[5];
+            memcpy(frame + 6, mock_freq_resp + 5, 6);
+            reply_length = 12;
+        }
+        else if (command[4] == 0x07
+                 && (command[5] == 0xc2 || command[5] == 0xd2))
+        {
+            frame[4] = command[4];
+            frame[5] = command[5];
+            frame[6] = 0;  /* Dual watch off; main receiver selected. */
+            frame[7] = 0xfd;
+            reply_length = 8;
+        }
+        else if (command[4] == 0x14 && command[5] == 0x0c)
+        {
+            frame[4] = command[4];
+            frame[5] = command[5];
+            frame[6] = 0x01;
+            frame[7] = 0x28;
+            frame[8] = 0xfd;
+            reply_length = 9;
+        }
     }
 
     if (m->civ_reply_length >= 6 && m->civ_reply_length <= (int)sizeof(frame))
@@ -686,8 +739,14 @@ static void mock_service_civ(struct mock_server *m, uint8_t *buf, int n,
             break;
 
         case ICOM_NETWORK_PACKET_KIND_CIV:
-            mock_reply_civ(m, buf, n, from, from_length, cli);
+        {
+            struct icom_network_packet_civ request;
+            if (icom_network_packet_parse_civ(buf, (size_t)n, &request) == RIG_OK)
+            {
+                mock_reply_civ(m, from, from_length, cli, &request);
+            }
             break;
+        }
 
         case ICOM_NETWORK_PACKET_KIND_PING:
             if (buf[0x10] == 0x01)
@@ -748,6 +807,45 @@ static void mock_service_audio(struct mock_server *m, uint8_t *buf, int n,
     if (k == ICOM_NETWORK_PACKET_KIND_RETRANSMIT)
     {
         mock_audio_retransmit(m, buf, n);
+        return;
+    }
+
+    if (k == ICOM_NETWORK_PACKET_KIND_AUDIO)
+    {
+        struct icom_network_packet_audio audio;
+        if (icom_network_packet_parse_audio(buf, (size_t)n, &audio) == RIG_OK)
+        {
+            m->audio_tx_sequence = icom_network_get_le16(buf + ICOM_NETWORK_OFF_SEQUENCE);
+            int offset = m->audio_tx_bytes;
+            if (offset < (int)sizeof(m->audio_tx_prefix))
+            {
+                size_t n = sizeof(m->audio_tx_prefix) - offset;
+                if (n > audio.payload_length) { n = audio.payload_length; }
+                memcpy(m->audio_tx_prefix + offset, audio.data, n);
+            }
+            if (audio.send_sequence < 2
+                    && audio.payload_length <= sizeof(m->tx_audio[0])
+                    && !m->tx_audio_length[audio.send_sequence])
+            {
+                memcpy(m->tx_audio[audio.send_sequence], audio.data, audio.payload_length);
+                m->tx_audio_length[audio.send_sequence] = audio.payload_length;
+            }
+            int idx = m->audio_tx_packets;
+            if (idx >= 0 && idx < 16)
+            {
+                m->audio_tx_sequences[idx] = m->audio_tx_sequence;
+            }
+            m->audio_tx_bytes += audio.payload_length;
+            m->audio_tx_packets = idx + 1;
+        }
+        return;
+    }
+
+    if (k == ICOM_NETWORK_PACKET_KIND_CONTROL && type == ICOM_NETWORK_CTL_IDLE)
+    {
+        m->audio_idle_sequence = icom_network_get_le16(
+                                     buf + ICOM_NETWORK_OFF_SEQUENCE);
+        m->audio_idle_count++;
         return;
     }
 
@@ -901,4 +999,12 @@ void mock_stop(struct mock_server *m)
     if (m->civ_fd >= 0) { socket_close(m->civ_fd); }
 
     socket_close(m->audio_fd);
+}
+
+void mock_request_audio_replay(struct mock_server *m, uint16_t sequence)
+{
+    for (int i = 0; i < 200 && m->ask_audio_retransmit; i++) { usleep(1000); }
+
+    m->audio_retransmit_sequence = (int)sequence;
+    m->ask_audio_retransmit = 1;
 }
