@@ -652,10 +652,87 @@ void test_ringbuf_failed_wakes_timed_wait(void)
 }
 
 
+static void *indefinite_pause_reader(void *arg)
+{
+    struct failed_wake_ctx *c = arg;
+    unsigned char dst[64];
+    struct timespec t0, t1;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    c->got = stream_ringbuf_read(c->rb, dst, sizeof(dst), -1);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    c->elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000
+                    + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    return NULL;
+}
+
+/* An indefinite reader must wake when paused rather than sleeping until
+ * close or failure. */
+void test_ringbuf_paused_wakes_indefinite_wait(void)
+{
+    struct rig_stream_ringbuf rb;
+    struct failed_wake_ctx ctx;
+    pthread_t th;
+
+    stream_ringbuf_init(&rb, 1024);
+    ctx.rb = &rb;
+    ctx.got = 99;
+    ctx.elapsed_ms = -1;
+    TEST_ASSERT(pthread_create(&th, NULL, indefinite_pause_reader, &ctx) == 0);
+
+    usleep(50 * 1000);
+    pthread_mutex_lock(&rb.lock);
+    rb.paused = 1;
+    pthread_cond_broadcast(&rb.data_available);
+    pthread_mutex_unlock(&rb.lock);
+    pthread_join(th, NULL);
+
+    TEST_CHECK(ctx.got == 0);
+    TEST_CHECK_(ctx.elapsed_ms < 1500,
+                "woke after %ld ms, expected prompt wake on pause",
+                ctx.elapsed_ms);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+
+/* If data is queued and the ring is marked failed before an indefinite waiter
+ * reacquires the lock, the wait must still succeed so those final bytes drain. */
+void test_ringbuf_failed_with_buffered_data_delivers(void)
+{
+    struct rig_stream_ringbuf rb;
+    struct failed_wake_ctx ctx;
+    pthread_t th;
+    unsigned char byte = 0xAB;
+
+    stream_ringbuf_init(&rb, 1024);
+    ctx.rb = &rb;
+    ctx.got = 99;
+    ctx.elapsed_ms = -1;
+    TEST_ASSERT(pthread_create(&th, NULL, indefinite_pause_reader, &ctx) == 0);
+
+    usleep(50 * 1000);
+    pthread_mutex_lock(&rb.lock);
+    TEST_CHECK(stream_ringbuf_write_bounded_locked(&rb, &byte, 1, 1) == 1);
+    rb.failed = 1;
+    pthread_cond_broadcast(&rb.data_available);
+    pthread_mutex_unlock(&rb.lock);
+    pthread_join(th, NULL);
+
+    TEST_CHECK(ctx.got == 1);
+    TEST_MSG("expected 1 buffered byte to drain before failure, got %zu",
+             ctx.got);
+
+    stream_ringbuf_destroy(&rb);
+}
+
+
 TEST_LIST =
 {
     { "stream_ringbuf_failed_drains_then_stops", test_ringbuf_failed_drains_then_stops },
     { "stream_ringbuf_failed_wakes_timed_wait", test_ringbuf_failed_wakes_timed_wait },
+    { "stream_ringbuf_paused_wakes_indefinite_wait", test_ringbuf_paused_wakes_indefinite_wait },
+    { "stream_ringbuf_failed_with_buffered_data_delivers", test_ringbuf_failed_with_buffered_data_delivers },
     { "stream_ringbuf_init_zero_capacity", test_ringbuf_init_zero_capacity },
     { "stream_ringbuf_init_destroy",   test_ringbuf_init_destroy },
     { "stream_ringbuf_write_read",     test_ringbuf_write_read },

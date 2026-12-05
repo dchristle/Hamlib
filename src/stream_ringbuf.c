@@ -313,15 +313,20 @@ int stream_ringbuf_wait_data_locked(struct rig_stream_ringbuf *rb,
         return -1;
     }
 
-    /* Block indefinitely: wait until data arrives or the ring is closed. */
+    /* Block indefinitely: wait until data arrives or the ring stops/pauses. */
     if (timeout_ms < 0)
     {
-        while (rb->count == 0 && !rb->closing && !rb->failed)
+        while (rb->count == 0 && !rb->closing && !rb->failed && !rb->paused)
         {
             pthread_cond_wait(&rb->data_available, &rb->lock);
         }
 
-        return (rb->closing || rb->count == 0) ? -1 : 0;
+        if (rb->closing)
+        {
+            return -1;
+        }
+
+        return (rb->count > 0) ? 0 : -1;
     }
 
     struct timespec ts;
