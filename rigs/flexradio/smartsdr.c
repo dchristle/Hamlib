@@ -328,7 +328,9 @@ static int smartsdr_open_session(RIG *rig)
     char resp[SMARTSDR_RESP_LEN];
     int saved_timeout = rp->timeout;
 
-    /* A new session starts with no DAX routing of its own. */
+    /* A new session starts healthy with no DAX routing of its own. */
+    priv->session_lost = 0;
+    priv->session_lost_reason = RIG_COMM_REASON_NONE;
     priv->dax_tx_routed = 0;
 
     rp->timeout = (saved_timeout > 8000) ? saved_timeout : 8000;
@@ -422,7 +424,11 @@ int smartsdr_open(RIG *rig)
     if (retval != RIG_OK)
     {
         /* The frontend closes the port and does not call rig_close after a
-         * failed open, so the reader has to be taken down here. */
+         * failed open, so unwind spectrum/metering, any created slice, and the
+         * control reader while replies can still arrive. */
+        smartsdr_spectrum_stop(rig);
+        smartsdr_meters_stop(rig);
+        smartsdr_release_opened_slice(rig);
         smartsdr_control_stop(rig);
     }
 
