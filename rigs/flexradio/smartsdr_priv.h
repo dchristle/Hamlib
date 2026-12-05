@@ -157,12 +157,13 @@ struct smartsdr_reply_waiter
 };
 
 
-/* Longest string-valued property is the antenna list, e.g. "ANT1,ANT2,XVTA". */
+/* Longest string-valued property is the antenna or mode list, e.g.
+ * "ANT1,ANT2,RX_A,RX_B,XVTA,XVTB". */
 struct smartsdr_prop_value
 {
     int      ival;
     double   dval;          /* for properties that need range or fraction */
-    char     sval[40];
+    char     sval[64];
     uint8_t  seen;          /* 0 until the radio has reported it */
     int64_t  stamp_ms;      /* when it was last reported or set */
 };

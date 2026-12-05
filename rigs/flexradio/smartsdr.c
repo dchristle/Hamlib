@@ -89,7 +89,9 @@ static int smartsdr_cleanup(RIG *rig);
  * smartsdr_vfo_is_sub() accepts A/B as aliases. */
 #define SMARTSDR_VFO (RIG_VFO_MAIN|RIG_VFO_SUB)
 
-#define SMARTSDR_ANTS 3
+#define SMARTSDR_RX_ANTS \
+    (RIG_ANT_1|RIG_ANT_2|RIG_ANT_3|RIG_ANT_4|RIG_ANT_5|RIG_ANT_6)
+#define SMARTSDR_TX_ANTS (RIG_ANT_1|RIG_ANT_2|RIG_ANT_4|RIG_ANT_6)
 
 
 /* Shared by every SmartSDR model (smartsdr_caps.h points .stream_caps here). */

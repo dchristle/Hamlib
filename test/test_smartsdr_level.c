@@ -630,6 +630,49 @@ void test_tuner_is_not_advertised(void)
 }
 
 
+/* RX_B is receive-only (RIG_ANT_5), XVTB is RX+TX (RIG_ANT_6), XVTA remains
+ * RIG_ANT_4, and unknown antenna bits fail with -RIG_EINVAL. */
+void test_ant_ports_rx_b_and_xvtb(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    value_t opt;
+    ant_t curr = RIG_ANT_NONE, tx = RIG_ANT_NONE, rx = RIG_ANT_NONE;
+
+    memset(&opt, 0, sizeof(opt));
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+
+    rig = open_on_mock(&m);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_4, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=XVTA"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 txant=XVTA"));
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_5, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=RX_B"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 txant=RX_B"));
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
+                           &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(rx == RIG_ANT_5 && curr == RIG_ANT_5);
+    TEST_CHECK(tx == RIG_ANT_4);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_6, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=XVTB"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 txant=XVTB"));
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
+                           &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(rx == RIG_ANT_6 && tx == RIG_ANT_6 && curr == RIG_ANT_6);
+
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_7, opt) == -RIG_EINVAL);
+
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "level_af_scales_to_percent",             test_level_af_scales_to_percent },
@@ -660,5 +703,6 @@ TEST_LIST =
     { "ptt_off_never_moves_the_transmitter",    test_ptt_off_never_moves_the_transmitter },
     { "every_advertised_level_has_a_range",     test_every_advertised_level_has_a_range },
     { "tuner_is_not_advertised",                test_tuner_is_not_advertised },
+    { "ant_ports_rx_b_and_xvtb",                test_ant_ports_rx_b_and_xvtb },
     { NULL, NULL }
 };

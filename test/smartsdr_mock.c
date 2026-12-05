@@ -55,7 +55,7 @@ const char *const smartsdr_mock_default_slice =
     "tx=1 active=1 audio_level=50 audio_pan=50 audio_mute=0 anf=0 nr=0 "
     "nr_level=0 nb=0 nb_level=0 wnb=0 apf=0 apf_level=0 squelch=1 "
     "squelch_level=20 diversity=0 rfgain=20 "
-    "ant_list=ANT1,ANT2,RX_A,XVTA tx_ant_list=ANT1,ANT2,XVTA "
+    "ant_list=ANT1,ANT2,RX_A,RX_B,XVTA,XVTB tx_ant_list=ANT1,ANT2,XVTA,XVTB "
     "mode_list=LSB,USB,AM,CW,DIGL,DIGU,SAM,FM,NFM,RTTY";
 
 /* What the radio says about itself, for the two commands rig_open asks. */

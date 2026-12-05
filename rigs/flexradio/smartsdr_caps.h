@@ -96,27 +96,29 @@
 
     .rx_range_list1 =  { {
             .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
-            .low_power = -1, .high_power = -1, SMARTSDR_VFO
+            .low_power = -1, .high_power = -1, SMARTSDR_VFO,
+            .ant = SMARTSDR_RX_ANTS
         },
         RIG_FRNG_END,
     },
     .tx_range_list1 =  {
         /* restricted to ham band */
-        FRQ_RNG_HF(1, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_ANTS),
-        FRQ_RNG_6m(1, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_ANTS),
+        FRQ_RNG_HF(1, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_TX_ANTS),
+        FRQ_RNG_6m(1, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_TX_ANTS),
         RIG_FRNG_END,
     },
 
     .rx_range_list2 =  { {
             .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
-            .low_power = -1, .high_power = -1, SMARTSDR_VFO
+            .low_power = -1, .high_power = -1, SMARTSDR_VFO,
+            .ant = SMARTSDR_RX_ANTS
         },
         RIG_FRNG_END,
     },
     .tx_range_list2 =  {
         /* restricted to ham band */
-        FRQ_RNG_HF(2, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_ANTS),
-        FRQ_RNG_6m(2, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_ANTS),
+        FRQ_RNG_HF(2, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_TX_ANTS),
+        FRQ_RNG_6m(2, SMARTSDR_MODES, W(1), W(100), SMARTSDR_VFO, SMARTSDR_TX_ANTS),
         RIG_FRNG_END,
     },
 

@@ -448,11 +448,40 @@ int smartsdr_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
 }
 
 
-/* Antenna ports, in RIG_ANT_1..4 order. RX_A is receive-only, which the radio
- * enforces by omitting it from tx_ant_list. */
-static const char *const smartsdr_ant_names[] = { "ANT1", "ANT2", "RX_A", "XVTA" };
+/* Antenna ports, in RIG_ANT_1..6 order. RX_A and RX_B are receive-only,
+ * which the radio enforces by omitting them from tx_ant_list. */
+static const char *const smartsdr_ant_names[] = {
+    "ANT1", "ANT2", "RX_A", "XVTA", "RX_B", "XVTB"
+};
 #define SMARTSDR_ANT_COUNT \
     ((int)(sizeof(smartsdr_ant_names) / sizeof(smartsdr_ant_names[0])))
+
+
+static int ant_list_contains(const char *list, const char *name)
+{
+    size_t nlen = strlen(name);
+    const char *p = list;
+
+    while (*p != '\0')
+    {
+        const char *comma = strchr(p, ',');
+        size_t tok_len = comma ? (size_t)(comma - p) : strlen(p);
+
+        if (tok_len == nlen && strncmp(p, name, nlen) == 0)
+        {
+            return 1;
+        }
+
+        if (!comma)
+        {
+            break;
+        }
+
+        p = comma + 1;
+    }
+
+    return 0;
+}
 
 
 static ant_t ant_from_name(const char *name)
@@ -505,8 +534,8 @@ int smartsdr_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
      * transmit-capable, so a receive-only port cannot land on txant. */
     smartsdr_state_lock(priv);
     tx_capable = smartsdr_prop_valid(priv, SMARTSDR_P_TX_ANT_LIST)
-                 && strstr(priv->props[SMARTSDR_P_TX_ANT_LIST].sval, name)
-                 != NULL;
+                 && ant_list_contains(priv->props[SMARTSDR_P_TX_ANT_LIST].sval,
+                                      name);
     smartsdr_state_unlock(priv);
 
     if (tx_capable)

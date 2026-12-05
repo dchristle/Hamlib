@@ -361,7 +361,7 @@ void test_absorb_truncates_an_overlong_string(void)
 
     snprintf(line, sizeof(line),
              "S1|slice 0 tx_ant_list=%s",
-             "ANT1,ANT2,XVTA,XVTB,ANT3,ANT4,ANT5,ANT6,ANT7,ANT8,ANT9");
+             "ANT1,ANT2,XVTA,XVTB,ANT3,ANT4,ANT5,ANT6,ANT7,ANT8,ANT9,ANT10,ANT11,ANT12");
     smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE, line);
 
     TEST_CHECK(strlen(priv->props[SMARTSDR_P_TX_ANT_LIST].sval) == room - 1);
