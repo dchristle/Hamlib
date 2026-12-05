@@ -541,6 +541,9 @@ Semantics:
   increments the underrun counter. A non-NULL `info` additionally reports
   the producer sample index, drops, and capture time on read or
   carries the burst target on write.
+- **Local PCM TX writes** preserve unread samples. A write that makes partial
+  progress reports its accepted whole-frame prefix; retry the remaining suffix.
+  A converter may retain one slice of output while the native ring is full.
 - **Codec-frame streams** (compressed formats, e.g. `OPUS`) transport
   whole codec frames instead of a byte stream: `rig_stream_read()` returns
   **exactly one codec frame per call** — a buffer of
@@ -560,8 +563,15 @@ Semantics:
   which cannot wait) a full ring drops the NEWEST frame, counted as an
   overrun with its duration in `dropped_samples_overrun` and the loss
   surfacing to the reader as a start-index jump.
-- **drain** (TX) blocks until the ring buffer drains or the timeout
-  elapses.
+- **drain** (TX) waits for the native TX ring or the backend's drain hook.
+  If Hamlib resamples TX locally, the first drain call ends the current
+  segment, even with a zero timeout. Hamlib places the resampler tail
+  into the ring in order as space becomes available. On `-RIG_ETIMEOUT`,
+  retry drain with the same handle or close it to discard pending data.
+  Once drain succeeds, the next write starts a fresh resampler segment.
+  Native PCM and format- or channel-only conversion use the ordinary
+  ring or backend drain. The Icom network backend includes local submission
+  of its final frame; the radio does not acknowledge playout.
 - **pause/resume** stop and restart backend device I/O. **mute/unmute**
   act at the ring-buffer level (RX writes discarded, TX reads return
   zeros). They are independent: a stream can be muted but not paused, and
@@ -693,7 +703,7 @@ on a failed stream. A failed stream stays failed: close it and open a new
 one once the rig is back. A remote rigctld forwards the failure as an ERROR
 frame (§6.2), so a netrigctl client stream behaves the same way.
 
-The overflow policy for raw streams is **overwrite-oldest**: a full ring
+The RX overflow policy for raw streams is **overwrite-oldest**: a full ring
 buffer never blocks the producer; the oldest unread bytes are dropped and
 `overruns` increments. This keeps the stream current (most-recent data
 wins), which is the right trade-off for real-time audio/I/Q. Codec-frame
@@ -997,8 +1007,10 @@ error). Commands with no output fields answer with the echo line and
   stream keeps its UDP socket, subscription and counters.
 - `\stream_mute <stream_id>` / `\stream_unmute <stream_id>` — keep
   the stream flowing but discard RX payloads / substitute silence on TX.
-- `\stream_drain <stream_id>` — block until the TX ring has been
-  played out, bounded at 1 second.
+- `\stream_drain <stream_id>` — ask the server to drain its TX ring or
+  backend with a one-second timeout. Audio arrives separately over UDP,
+  so the daemon keeps its resampler segment open for packets still in
+  transit when the command arrives.
 
 `\stream_status <stream_id>` response fields, in order (scalars all
 decimal except `time_flags`):

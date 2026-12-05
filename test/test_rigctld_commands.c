@@ -112,12 +112,14 @@ extern int is_rigctld;
 #define EXPECTED_AUDIO_RATES \
     "800,1000,1600,2000,2400,3000,3200,4000,4800,6000,8000,9600,11025," \
     "12000,16000,19200,22050,24000,32000,44100,48000,96000"
+#define EXPECTED_AUDIO_TX_RATES EXPECTED_AUDIO_RATES ",192000"
 #define EXPECTED_IQ_RATES \
     "2400,3000,4000,4800,6000,8000,9600,11025,12000,16000,19200,22050," \
     "24000,32000,38400,44100,48000,64000,96000,192000"
 #else
 /* Without the resampler the effective sets equal the native sets. */
 #define EXPECTED_AUDIO_RATES EXPECTED_AUDIO_NATIVE_RATES
+#define EXPECTED_AUDIO_TX_RATES EXPECTED_AUDIO_NATIVE_RATES
 #define EXPECTED_IQ_RATES    EXPECTED_IQ_NATIVE_RATES
 #endif
 
@@ -131,7 +133,7 @@ extern int is_rigctld;
     "native_rates=" EXPECTED_AUDIO_NATIVE_RATES " native_channels=1,2"
 #define EXPECTED_AUDIO_TX_LINE \
     "type=AUDIO_TX formats=PCM_S8,PCM_U8,PCM_S16,PCM_F32,OPUS " \
-    "rates=" EXPECTED_AUDIO_RATES " channels=1,2 max_streams=4 " \
+    "rates=" EXPECTED_AUDIO_TX_RATES " channels=1,2 max_streams=4 " \
     "flags=TIMED_TX_COARSE,TIMED_TX_SAMPLE,BURST_PTT tx_horizon_ms=30000 " \
     "native_formats=PCM_F32,OPUS " \
     "native_rates=" EXPECTED_AUDIO_NATIVE_RATES " native_channels=1,2"
@@ -4417,6 +4419,55 @@ void test_cmd_stream_drain(void)
 }
 
 
+#ifdef HAVE_SAMPLERATE
+static void test_cmd_stream_drain_keeps_resampler_open(void)
+{
+    RIG *rig = stream_test_begin();
+    char response[1024], command[64];
+    int id, port;
+
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 12000",
+                        response, sizeof(response)) == RIG_OK);
+    TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                   &g_stream_registry, id);
+    TEST_ASSERT(s != NULL && s->backend_stream != NULL);
+    rig_stream_t *tx = s->backend_stream;
+    TEST_ASSERT(rig_stream_get_conversions(tx) & RIG_STREAM_CONV_RATE);
+
+    int16_t pcm[480] = { 0 };
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 0,
+                                 NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    uint64_t before = rig_stream_get_samples_written(tx);
+    TEST_ASSERT(before > 0);
+
+    snprintf(command, sizeof(command), "\\stream_drain %d", id);
+    TEST_CHECK(run_cmd(rig, command, response, sizeof(response)) == RIG_OK);
+    TEST_CHECK(rig_stream_get_samples_written(tx) == before);
+
+    /* A data packet overtaken by the control command still belongs to
+     * the ongoing conversion segment. */
+    int sock = create_client_udp_socket();
+    TEST_ASSERT(sock >= 0);
+    unsigned char pkt[RIG_STREAM_HEADER_SIZE + sizeof(pcm)];
+    size_t len = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX, (uint16_t)id,
+                                   0, 480, 12000, RIG_STREAM_FMT_ID_PCM_S16, 1,
+                                   pcm, sizeof(pcm));
+    TEST_CHECK(send_data_pkt(sock, port, pkt, len) == 0);
+    WAIT_UNTIL_MS(rig_stream_get_samples_written(tx) > before, FEEDER_TAKEUP_MS);
+    TEST_CHECK(rig_stream_get_samples_written(tx) > before);
+    close(sock);
+
+    snprintf(command, sizeof(command), "\\stream_close %d", id);
+    run_cmd(rig, command, response, sizeof(response));
+    stream_test_end(rig);
+}
+#endif
+
+
 void test_cmd_stream_drain_not_found(void)
 {
     RIG *rig = stream_test_begin();
@@ -6969,6 +7020,9 @@ TEST_LIST =
     { "cmd_stream_status_not_found",        test_cmd_stream_status_not_found },
     { "cmd_stream_metadata_read",            test_cmd_stream_metadata_read },
     { "cmd_stream_drain",                   test_cmd_stream_drain },
+#ifdef HAVE_SAMPLERATE
+    { "cmd_stream_drain_keeps_resampler_open", test_cmd_stream_drain_keeps_resampler_open },
+#endif
     { "cmd_stream_drain_not_found",         test_cmd_stream_drain_not_found },
     { "cmd_stream_list",                    test_cmd_stream_list },
     { "cmd_stream_list_empty",              test_cmd_stream_list_empty },

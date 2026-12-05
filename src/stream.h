@@ -88,6 +88,11 @@ struct rig_stream
                                      * and the ring, NULL on a native stream.
                                      * The ring always holds the CONSUMER's
                                      * format: requested for RX, native for TX. */
+    /* Protected by ringbuf.lock. A conversion owner works outside the mutex;
+     * a timed-out drain keeps the segment fenced until a retry succeeds. */
+    int conv_busy;
+    int tx_draining;
+    uint64_t drained_segments;      /* Identifies the segment joined by a drain */
     struct rig_stream_ringbuf ringbuf;
     HAMLIB_ATOMIC int active;          /* 1 = running, 0 = closed */
     HAMLIB_ATOMIC int paused;          /* 1 = backend I/O stopped */
@@ -104,6 +109,9 @@ struct rig_stream
                      * detection), or ingested from the wire on a netrigctl
                      * consumer stream */
     void *backend_priv;             /* Backend-specific per-stream state */
+    /* Called under ringbuf.lock before terminal state becomes observable;
+     * must not wait for backend I/O or acquire a transport lifetime lock. */
+    void (*cancel)(struct rig_stream *stream);
     HAMLIB_ATOMIC int
     gap_count;        /* Radio-side packet gaps detected by backend */
 
@@ -229,6 +237,15 @@ void rig_stream_state_cleanup(struct rig_stream_state *state);
  * declaration. Returns RIG_OK, or -RIG_EINVAL/-RIG_ENOMEM. */
 int stream_set_session_caps(RIG *rig, const struct rig_stream_caps *caps,
                             int count);
+
+/* rigctld's TCP drain request has no ordered end marker for its UDP samples. */
+int stream_drain_passive(RIG *rig, rig_stream_t *stream, int timeout_ms);
+
+/* Wait for the ring and optional worker status under ringbuf.lock.
+ * The worker sets -RIG_ETIMEOUT while it owns a dequeued frame, then RIG_OK
+ * on completion or a delivery error. NULL waits for the ring alone. */
+int stream_drain_ring(struct rig_stream *stream, int timeout_ms,
+                      const int *dispatch_status);
 
 /* Backend-facing producer write: applies the stream's conversion pipeline
  * (native -> requested, when one is active) and writes into the ring
