@@ -167,6 +167,7 @@ struct rig_stream
     struct rig_stream_tx_target tx_targets[RIG_STREAM_TX_TARGET_DEPTH];
     int tx_target_head;             /* Next write slot */
     int tx_target_count;            /* Valid entries (<= depth) */
+    int tx_target_wake;             /* One-shot wake for target-only writes */
     size_t pending_eob_bytes;       /* Remaining suffix bytes from a partial
                                      * PCM write carrying EOB */
     int tx_eob_tail_armed;          /* Trailing EOB awaits rate-conv finish */
@@ -380,5 +381,10 @@ void stream_record_write_status(struct rig_stream *stream,
                                 const struct rig_stream_write_status *ev,
                                 int remote);
 
+
+/* Wait up to timeout_ms for TX ring data or a target-only wakeup (e.g.
+ * zero-length EOB). Returns readable bytes, or 0 on target wake, stop, or
+ * timeout (booking underrun only on genuine empty-ring timeout). */
+size_t stream_tx_wait_available(struct rig_stream *stream, int timeout_ms);
 
 #endif /* HAMLIB_STREAM_H */

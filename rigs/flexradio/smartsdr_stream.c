@@ -2293,8 +2293,7 @@ static void *smartsdr_tx_thread(void *arg)
          * so audio that can be seen has all its targets queued. Reading
          * straight from a wait would send the first frame of a burst that
          * arrived during it before its SOB keyed the radio. */
-        size_t avail = stream_ringbuf_wait_available(&stream->ringbuf,
-            wait_ms);
+        size_t avail = stream_tx_wait_available(stream, wait_ms);
         size_t send_pairs = smartsdr_tx_service_targets(
                                 ss, stream, SMARTSDR_TX_STEREO_PAIRS);
 
@@ -2323,8 +2322,7 @@ static void *smartsdr_tx_thread(void *arg)
 
             if (avail == 0 && got < send_bytes)
             {
-                avail = stream_ringbuf_wait_available(&stream->ringbuf,
-                                                      wait_ms);
+                avail = stream_tx_wait_available(stream, wait_ms);
 
                 if (avail > 0)
                 {

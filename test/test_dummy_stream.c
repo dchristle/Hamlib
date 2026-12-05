@@ -3740,6 +3740,132 @@ void test_codec_tx_drain_does_not_hang_with_eob(void)
 }
 
 
+struct zero_eob_ptt_watch
+{
+    pthread_mutex_t lock;
+    int unkeyed;
+    struct timespec unkey_ts;
+};
+
+static int zero_eob_ptt_cb(RIG *rig, vfo_t vfo, ptt_t ptt, rig_ptr_t arg)
+{
+    (void)rig;
+    (void)vfo;
+    struct zero_eob_ptt_watch *watch = (struct zero_eob_ptt_watch *)arg;
+
+    if (ptt == RIG_PTT_OFF)
+    {
+        pthread_mutex_lock(&watch->lock);
+        clock_gettime(CLOCK_MONOTONIC, &watch->unkey_ts);
+        watch->unkeyed = 1;
+        pthread_mutex_unlock(&watch->lock);
+    }
+
+    return RIG_OK;
+}
+
+
+/* A zero-length EOB write after buffered audio has played must wake the TX
+ * worker immediately instead of waiting out the 100 ms poll timeout. */
+void test_zero_length_eob_wakes_tx_promptly(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_dummy_tx(rig);
+
+    struct rig_stream_write_info winfo;
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_SOB;
+
+    int16_t buf[480];       /* 10 ms at 48 kHz */
+    memset(buf, 0, sizeof(buf));
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, sizeof(buf), &written,
+                                 100, &winfo) == RIG_OK);
+
+    ptt_t ptt = RIG_PTT_OFF;
+
+    for (int i = 0; i < 50 && (ptt == RIG_PTT_OFF
+                               || stream_ringbuf_available(&stream->ringbuf) > 0); i++)
+    {
+        struct timespec ts = { 0, 5000000L };   /* 5 ms */
+        nanosleep(&ts, NULL);
+        rig_get_ptt(rig, RIG_VFO_CURR, &ptt);
+    }
+
+    TEST_ASSERT(ptt != RIG_PTT_OFF);
+    /* Wait 20 ms so the TX worker is asleep inside stream_tx_wait_available(..., 100). */
+    hl_usleep(20000);
+
+    struct zero_eob_ptt_watch watch;
+    pthread_mutex_init(&watch.lock, NULL);
+    watch.unkeyed = 0;
+    memset(&watch.unkey_ts, 0, sizeof(watch.unkey_ts));
+    TEST_ASSERT(rig_set_ptt_callback(rig, zero_eob_ptt_cb, &watch) == RIG_OK);
+
+    memset(&winfo, 0, sizeof(winfo));
+    winfo.flags = RIG_STREAM_TIME_FLAG_EOB;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, 0, &written, 0,
+                                 &winfo) == RIG_OK);
+
+    int unkeyed = 0;
+
+    for (int i = 0; i < 100 && !unkeyed; i++)
+    {
+        pthread_mutex_lock(&watch.lock);
+        unkeyed = watch.unkeyed;
+
+        if (unkeyed)
+        {
+            t1 = watch.unkey_ts;
+        }
+
+        pthread_mutex_unlock(&watch.lock);
+
+        if (unkeyed)
+        {
+            break;
+        }
+
+        struct timespec ts = { 0, 1000000L };   /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    rig_set_ptt_callback(rig, NULL, NULL);
+    pthread_mutex_destroy(&watch.lock);
+
+    long wake_ms = unkeyed
+                   ? (t1.tv_sec - t0.tv_sec) * 1000
+                     + (t1.tv_nsec - t0.tv_nsec) / 1000000
+                   : -1;
+
+    TEST_CHECK_(unkeyed, "zero-length EOB never released PTT");
+    TEST_CHECK_(unkeyed && wake_ms < 50,
+                "zero-length EOB took %ld ms to unkey (expected prompt wakeup)",
+                wake_ms);
+
+    /* Wait briefly for Hamlib's PTT cache and dummy priv->ptt to settle. */
+    for (int i = 0; i < 15; i++)
+    {
+        TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+
+        if (ptt == RIG_PTT_OFF)
+        {
+            break;
+        }
+
+        hl_usleep(20000);
+    }
+
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    rig_stream_close(rig, stream);
+    close_dummy(rig);
+}
+
+
 TEST_LIST =
 {
     { "caps_query",                   test_caps_query },
@@ -3804,5 +3930,6 @@ TEST_LIST =
     { "single_write_burst_stays_keyed",        test_single_write_burst_stays_keyed },
     { "cancelled_timed_burst_never_keys",      test_cancelled_timed_burst_never_keys },
     { "closing_mid_burst_unkeys",              test_closing_mid_burst_unkeys },
+    { "zero_length_eob_wakes_tx_promptly",     test_zero_length_eob_wakes_tx_promptly },
     { NULL, NULL }
 };

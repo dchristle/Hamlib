@@ -2316,6 +2316,8 @@ static int stream_write_pcm(struct rig_stream *stream, const void *buffer,
                                   + stream->skipped_samples
                                   + stream_conv_pending_frames(stream->conv);
             stream_push_tx_target_locked(stream, target);
+            stream->tx_target_wake = 1;
+            pthread_cond_broadcast(&stream->ringbuf.data_available);
         }
 
         pthread_mutex_unlock(&stream->ringbuf.lock);
@@ -2463,7 +2465,97 @@ static void stream_bind_eob_target(rig_stream_t *stream)
 
     stream->pending_eob_bytes = 0;
     stream_push_tx_target_locked(stream, &target);
+    stream->tx_target_wake = 1;
+    pthread_cond_broadcast(&stream->ringbuf.data_available);
     pthread_mutex_unlock(&stream->ringbuf.lock);
+}
+
+
+size_t stream_tx_wait_available(struct rig_stream *stream, int timeout_ms)
+{
+    if (!stream)
+    {
+        return 0;
+    }
+
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
+    size_t count = 0;
+
+    pthread_mutex_lock(&rb->lock);
+
+    if (rb->closing || rb->failed || rb->paused)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
+    }
+
+    if (rb->count > 0)
+    {
+        count = rb->count;
+        stream->tx_target_wake = 0;
+        pthread_mutex_unlock(&rb->lock);
+        return count;
+    }
+
+    if (stream->tx_target_wake)
+    {
+        stream->tx_target_wake = 0;
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
+    }
+
+    if (timeout_ms == 0)
+    {
+        pthread_mutex_unlock(&rb->lock);
+        return 0;
+    }
+
+    struct timespec ts;
+    clockid_t clk = rb->use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    clock_gettime(clk, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    while (rb->count == 0 && !stream->tx_target_wake)
+    {
+        if (rb->closing || rb->failed || rb->paused)
+        {
+            pthread_mutex_unlock(&rb->lock);
+            return 0;
+        }
+
+        int ret = timeout_ms < 0
+                  ? pthread_cond_wait(&rb->data_available, &rb->lock)
+                  : pthread_cond_timedwait(&rb->data_available, &rb->lock, &ts);
+
+        if (ret == ETIMEDOUT)
+        {
+            if (rb->count > 0 || stream->tx_target_wake)
+            {
+                break;
+            }
+
+            if (!rb->closing && !rb->failed && !rb->paused
+                    && rb->write_total > 0)
+            {
+                rb->underrun_count++;
+            }
+
+            pthread_mutex_unlock(&rb->lock);
+            return 0;
+        }
+    }
+
+    count = rb->count;
+    stream->tx_target_wake = 0;
+    pthread_mutex_unlock(&rb->lock);
+    return count;
 }
 
 int HAMLIB_API rig_stream_write(RIG *rig,
@@ -2563,6 +2655,8 @@ int HAMLIB_API rig_stream_write(RIG *rig,
             {
                 target.sample_index = stream->codec_pos;
                 stream_push_tx_target_locked(stream, &target);
+                stream->tx_target_wake = 1;
+                pthread_cond_broadcast(&stream->ringbuf.data_available);
             }
 
             pthread_mutex_unlock(&stream->ringbuf.lock);
