@@ -45,6 +45,7 @@
 #include "stream_anchor.h"
 #include "stream_proto.h"
 #include "stream_time.h"
+#include "stream_tx_lead.h"
 
 /* The radio frames its own audio in 20 ms chunks for every codec; TX uses the
  * same duration by default (net_tx_frame_ms overrides). */
@@ -274,7 +275,15 @@ struct icom_network_stream_state
     struct rig_audio_codec_state *codec;
     pthread_t thread;
     HAMLIB_ATOMIC int running;  /* thread stop flag; read by the stream thread */
+    int tx_dispatch_status;   /* ring lock: OK idle, ETIMEOUT pending, EIO failed */
     unsigned tx_send_errors;  /* failed wire sends; first one is logged */
+    int64_t tx_drop_since_ms;
+    struct stream_tx_lead tx_lead;
+    struct icom_network_audio_tx_token tx_token;
+    struct icom_network_audio_pending tx_pending;
+    void (*test_tx_hook)(void *, uint64_t);
+    void *test_tx_hook_context;
+    int test_audio_deadline;
     int thread_started;
     enum icom_network_audio_user audio_user;
     unsigned generation;     /* the session connection this stream runs on */
@@ -301,6 +310,34 @@ struct icom_network_stream_state
     uint64_t decoded_wire_bytes; /* ... from this many wire bytes, which sizes
                                 losses in samples */
 };
+
+void icom_network_test_tx_hook(struct rig_stream *stream,
+        void (*hook)(void *, uint64_t), void *context)
+{
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    struct icom_network_stream_state *st = stream->backend_priv;
+    if (st)
+    {
+        st->test_tx_hook = hook;
+        st->test_tx_hook_context = context;
+    }
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+}
+
+int icom_network_test_tx_audio_deadline(struct rig_stream *stream, int enabled)
+{
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    struct icom_network_stream_state *st = stream->backend_priv;
+    int ret = -RIG_EINVAL;
+    if (st && st->audio_user == ICOM_NETWORK_AUDIO_TX && !st->tx_lead.started
+            && (!enabled || st->tx_lead.lead_ms))
+    {
+        st->test_audio_deadline = enabled != 0;
+        ret = RIG_OK;
+    }
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+    return ret;
+}
 
 /* Map a negotiated Icom network codec id to a Hamlib device codec. */
 static rig_audio_codec_t icom_network_codec_map(uint8_t net_codec)
@@ -589,28 +626,53 @@ static void *icom_network_rx_thread(void *arg)
     return NULL;
 }
 
+static int icom_network_tx_stopped(struct icom_network_stream_state *st)
+{
+    pthread_mutex_lock(&st->stream->ringbuf.lock);
+    int stopped = !st->running || st->stream->ringbuf.closing
+                  || st->stream->ringbuf.failed;
+    pthread_mutex_unlock(&st->stream->ringbuf.lock);
+    return stopped;
+}
+
 /* Fill one wire frame from the ring, padding a genuine underrun with silence.
  * Returns the bytes gathered, which is 0 when the producer had nothing at all. */
 static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
                                          size_t frame_bytes)
 {
     struct rig_stream *stream = st->stream;
+    struct rig_stream_ringbuf *rb = &stream->ringbuf;
     size_t got = 0;
 
-    while (got < frame_bytes && st->running)
+    /* Drain must see each byte either in the ring or owned by the worker. */
+    pthread_mutex_lock(&rb->lock);
+
+    while (got < frame_bytes && st->running && !rb->closing && !rb->failed)
     {
-        size_t n = stream_ringbuf_read(&stream->ringbuf, st->pcm_buffer + got,
-                                       frame_bytes - got, 100);
+        int timeout = st->tx_lead.lead_ms && got ? 1 : 100;
 
-        if (n == 0) { break; }   /* underrun: no data within the timeout */
+        if (stream_ringbuf_wait_data_locked(rb, timeout) != 0
+                || rb->failed || rb->closing)
+        {
+            break;
+        }
 
-        got += n;
+        got += stream_ringbuf_consume_locked(rb, st->pcm_buffer + got,
+                                             frame_bytes - got);
+
+        if (st->tx_dispatch_status == RIG_OK)
+        {
+            st->tx_dispatch_status = -RIG_ETIMEOUT;
+        }
     }
 
-    /* A partial frame because the stream is closing is not an underrun: the
-     * producer did not stall, the loop was told to stop. Padding and warning
-     * about it would report a fault on every clean close. */
-    if (got == 0 || got >= frame_bytes || !st->running) { return got; }
+    int stopped = !st->running || rb->closing || rb->failed;
+    pthread_mutex_unlock(&rb->lock);
+
+    /* Abort discards any partial frame held by the worker. */
+    if (stopped || icom_network_stream_ended(st)) { return 0; }
+
+    if (st->tx_lead.lead_ms || got == 0 || got >= frame_bytes) { return got; }
 
     rig_debug(RIG_DEBUG_WARN,
               "%s: TX underrun, padded %zu of %zu bytes with silence\n",
@@ -620,7 +682,7 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
      * negative, i.e. a click at every underrun. */
     memset(st->pcm_buffer + got, st->silence_fill, frame_bytes - got);
 
-    return frame_bytes;
+    return got;
 }
 
 /* Encode one frame into what goes on the wire. Returns the wire length and
@@ -651,12 +713,38 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
     return enc_bytes;
 }
 
+static int icom_network_tx_lead_ready(struct icom_network_stream_state *st,
+                                      size_t input_bytes, size_t fragment_offset)
+{
+    while (!icom_network_tx_stopped(st))
+    {
+        uint64_t first = st->tx_lead.frames;
+        if (st->passthrough) { first += fragment_offset / st->native_frame_bytes; }
+        int64_t now = icom_network_now_ms();
+        int64_t wait = stream_tx_lead_wait_range(&st->tx_lead, now,
+                         st->wire_rate, first,
+                         st->tx_lead.frames + input_bytes / st->native_frame_bytes);
+        if (wait < 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: TX sender lead exhausted at frame %llu\n",
+                      __func__, (unsigned long long)first);
+            stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            return -RIG_ETIMEOUT;
+        }
+        if (!wait) { return RIG_OK; }
+        int ret = icom_network_audio_tx_wait(st->sess, st->tx_token, now + wait);
+        if (ret != RIG_OK) { return ret; }
+    }
+    return -RIG_ENAVAIL;
+}
+
 /* Send one wire frame as max-payload packets (a 1920-byte LPCM16 frame travels
  * as 1364 + 556). */
-static void icom_network_tx_send_fragments(struct icom_network_stream_state *st,
-        const uint8_t *wire, size_t length)
+static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
+        const uint8_t *wire, size_t length, size_t input_bytes)
 {
     size_t off = 0;
+    int result = RIG_OK;
 
     while (off < length)
     {
@@ -667,8 +755,40 @@ static void icom_network_tx_send_fragments(struct icom_network_stream_state *st,
             chunk = ICOM_NETWORK_AUDIO_MAX_PAYLOAD;
         }
 
-        if (icom_network_audio_send(st->sess, st->generation, wire + off,
-                                    chunk) < 0)
+        if (st->tx_lead.lead_ms)
+        {
+            int ready = icom_network_tx_lead_ready(st, input_bytes, off);
+            if (ready != RIG_OK) { return ready; }
+        }
+        if (icom_network_tx_stopped(st)) { return -RIG_ENAVAIL; }
+
+        uint64_t first = st->tx_lead.frames;
+        uint64_t count = input_bytes / st->native_frame_bytes;
+        /* A compressed fragment depends on the entire codec input frame. */
+        if (st->passthrough)
+        {
+            size_t begin = off < input_bytes ? off : input_bytes;
+            size_t end = off + chunk < input_bytes ? off + chunk : input_bytes;
+            first += begin / st->native_frame_bytes;
+            count = (end + st->native_frame_bytes - 1) / st->native_frame_bytes
+                    - begin / st->native_frame_bytes;
+        }
+        int sent = icom_network_audio_tx_prepare(st->sess, st->tx_token,
+                       wire + off, chunk, first, count,
+                       stream_tx_lead_deadline(&st->tx_lead, st->wire_rate, first),
+                       !st->tx_lead.lead_ms, &st->tx_pending);
+        if (sent == RIG_OK)
+        {
+            sent = st->test_audio_deadline
+                   ? icom_network_audio_tx_send_until(st->sess, &st->tx_pending, 1)
+                   : icom_network_audio_tx_send(st->sess, &st->tx_pending);
+        }
+        if (sent >= 0)
+        {
+            stream_tx_lead_admitted(&st->tx_lead, st->tx_pending.admission_attempt_ms);
+        }
+        if (sent == -RIG_ENAVAIL) { return sent; }
+        if (sent < 0)
         {
             /* Logged once: this runs per wire frame, so a persistent fault
              * would otherwise flood the log. The total is reported when the
@@ -679,10 +799,36 @@ static void icom_network_tx_send_fragments(struct icom_network_stream_state *st,
             }
 
             st->tx_send_errors++;
+            if (sent != -RIG_ETIMEOUT)
+            {
+                stream_mark_failed(st->stream, RIG_COMM_REASON_SOCKET_ERROR);
+                return -RIG_EIO;
+            }
+
+            struct rig_stream_write_status event = { 0 };
+            event.event = RIG_STREAM_WRITE_EVENT_OVERRUN;
+            event.sample_index = st->tx_lead.frames;
+            if (st->passthrough)
+            {
+                size_t begin = off < input_bytes ? off : input_bytes;
+                size_t end = off + chunk < input_bytes ? off + chunk : input_bytes;
+                event.sample_index += begin / st->native_frame_bytes;
+                event.dropped_samples = (uint32_t)((end - begin)
+                                                   / st->native_frame_bytes);
+            }
+            pthread_mutex_lock(&st->stream->ringbuf.lock);
+            st->tx_dispatch_status = -RIG_EIO;
+            st->stream->ringbuf.overrun_count++;
+            st->stream->dropped_samples_overrun += event.dropped_samples;
+            pthread_mutex_unlock(&st->stream->ringbuf.lock);
+            stream_record_write_status(st->stream, &event, 0);
+            result = -RIG_ETIMEOUT;
+            if (st->tx_lead.lead_ms) { return result; }
         }
 
         off += chunk;
     }
+    return result;
 }
 
 /* TX thread: pull one frame from the ring, encode it, and put it on the wire.
@@ -707,18 +853,70 @@ static void *icom_network_tx_thread(void *arg)
 
         got = icom_network_tx_fill_frame(st, frame_bytes);
 
-        if (!st->running) { break; }
+        if (icom_network_tx_stopped(st)) { break; }
 
         if (got == 0) { continue; }  /* nothing produced; the ping keeps it up */
 
-        enc_bytes = icom_network_tx_encode(st, frame_bytes, &wire);
+        pthread_mutex_lock(&st->stream->ringbuf.lock);
+        void (*test_hook)(void *, uint64_t) = st->test_tx_hook;
+        void *test_context = st->test_tx_hook_context;
+        pthread_mutex_unlock(&st->stream->ringbuf.lock);
+        if (test_hook) { test_hook(test_context, st->tx_lead.frames); }
+        if (icom_network_tx_stopped(st)) { break; }
+
+        enc_bytes = icom_network_tx_encode(st,
+                         st->tx_lead.lead_ms ? got : frame_bytes, &wire);
 
         if (enc_bytes > 0)
         {
-            icom_network_tx_send_fragments(st, wire, enc_bytes);
+            int sent = icom_network_tx_send_fragments(st, wire, enc_bytes, got);
+            if (sent == -RIG_ENAVAIL)
+            {
+                if (!icom_network_tx_stopped(st) && !icom_network_stream_ended(st))
+                    { stream_mark_failed(st->stream, RIG_COMM_REASON_NONE); }
+                break;
+            }
+            if (sent != RIG_OK && st->tx_lead.lead_ms)
+            {
+                stream_mark_failed(st->stream, sent == -RIG_ETIMEOUT
+                                   ? RIG_COMM_REASON_NONE : RIG_COMM_REASON_SOCKET_ERROR);
+                break;
+            }
+            if (sent != RIG_OK && sent != -RIG_ETIMEOUT) { break; }
+            if (sent == RIG_OK) { st->tx_drop_since_ms = 0; }
+            else
+            {
+                int64_t now = icom_network_now_ms();
+                int timeout_ms = icom_network_session_config(st->sess)
+                                 ->liveness_timeout_ms;
+                if (!st->tx_drop_since_ms) { st->tx_drop_since_ms = now; }
+                if (timeout_ms > 0 && now - st->tx_drop_since_ms >= timeout_ms)
+                {
+                    rig_debug(RIG_DEBUG_WARN,
+                              "%s: TX local send failures exceeded %d ms\n",
+                              __func__, timeout_ms);
+                    stream_mark_failed(st->stream, RIG_COMM_REASON_SOCKET_ERROR);
+                    break;
+                }
+            }
+            pthread_mutex_lock(&st->stream->ringbuf.lock);
+
+            if (st->tx_dispatch_status == -RIG_ETIMEOUT)
+            {
+                st->tx_dispatch_status = RIG_OK;
+            }
+
+            pthread_mutex_unlock(&st->stream->ringbuf.lock);
+            st->tx_lead.frames += got / st->native_frame_bytes;
+        }
+        else
+        {
+            stream_mark_failed(st->stream, RIG_COMM_REASON_NONE);
+            break;
         }
     }
 
+    icom_network_audio_tx_cancel(st->sess, st->tx_token);
     return NULL;
 }
 
@@ -901,6 +1099,16 @@ static int icom_network_stream_setup(RIG *rig, struct rig_stream *stream,
 }
 
 
+static void icom_network_stream_cancel(struct rig_stream *stream)
+{
+    struct icom_network_stream_state *st = stream->backend_priv;
+    if (st && st->audio_user == ICOM_NETWORK_AUDIO_TX)
+    {
+        st->running = 0;
+        icom_network_audio_tx_cancel(st->sess, st->tx_token);
+    }
+}
+
 static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
 {
     struct icom_priv_data *priv = (struct icom_priv_data *)STATE(rig)->priv;
@@ -916,6 +1124,11 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
         return ret;
     }
 
+    if (!stream_type_is_rx(stream->type)
+            && icom_network_check_tx_geometry(priv->net_tx_lead_ms,
+                                              priv->net_tx_frame_ms) != RIG_OK)
+    { return -RIG_ECONF; }
+
     st = calloc(1, sizeof(*st));
 
     if (st == NULL)
@@ -926,6 +1139,7 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     st->rig = rig;
     st->stream = stream;
     st->sess = sess;
+    st->tx_lead.lead_ms = priv->net_tx_lead_ms;
 
     ret = icom_network_stream_setup(rig, stream, st);
 
@@ -935,12 +1149,21 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
         return ret;
     }
 
+    if (!stream_type_is_rx(stream->type) && st->tx_lead.lead_ms
+            && !st->passthrough)
+    {
+        icom_network_stream_state_free(st);
+        return -RIG_ECONF;
+    }
+
     /* Join the session's audio flow, starting it if this is the first stream.
      * AUDIO_RX and IQ_RX are two views of the same received flow, so the
      * session takes one reader of either kind and refuses a second. */
     st->audio_user = stream_type_is_rx(stream->type) ? ICOM_NETWORK_AUDIO_RX
                      : ICOM_NETWORK_AUDIO_TX;
-    ret = icom_network_audio_start(sess, st->audio_user, &st->generation);
+    ret = st->audio_user == ICOM_NETWORK_AUDIO_TX
+          ? icom_network_audio_tx_start(sess, &st->generation, &st->tx_token)
+          : icom_network_audio_start(sess, st->audio_user, &st->generation);
 
     if (ret != RIG_OK)
     {
@@ -948,22 +1171,42 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
         return ret;
     }
 
+    stream->backend_priv = st;
+    stream->cancel = icom_network_stream_cancel;
     thread_fn = stream_type_is_rx(stream->type) ? icom_network_rx_thread
                 : icom_network_tx_thread;
     st->running = 1;
 
     if (pthread_create(&st->thread, NULL, thread_fn, st) != 0)
     {
+        icom_network_stream_cancel(stream);
         st->running = 0;
+        stream->cancel = NULL;
+        stream->backend_priv = NULL;
         icom_network_audio_stop(sess, st->audio_user, st->generation);
         icom_network_stream_state_free(st);
         return -RIG_EIO;
     }
 
     st->thread_started = 1;
-    stream->backend_priv = st;
 
     return RIG_OK;
+}
+
+static int icom_network_stream_drain(RIG *rig, struct rig_stream *stream,
+                                     int timeout_ms)
+{
+    struct icom_network_stream_state *st = stream->backend_priv;
+    (void)rig;
+
+    if (st && stream_type_is_tx(stream->type))
+    {
+        if (icom_network_stream_ended(st)) { return -RIG_EIO; }
+
+        return stream_drain_ring(stream, timeout_ms, &st->tx_dispatch_status);
+    }
+
+    return stream_drain_ring(stream, timeout_ms, NULL);
 }
 
 static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
@@ -978,6 +1221,7 @@ static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
         return RIG_OK;
     }
 
+    icom_network_stream_cancel(stream);
     st->running = 0;
 
     if (st->thread_started)
@@ -996,6 +1240,7 @@ static int icom_network_stream_close(RIG *rig, struct rig_stream *stream)
      * up while nothing was open. */
     icom_network_audio_stop(st->sess, st->audio_user, st->generation);
 
+    stream->cancel = NULL;
     stream->backend_priv = NULL;
     icom_network_stream_state_free(st);
 
@@ -1155,6 +1400,7 @@ void icom_network_build_caps(struct rig_caps *out,
     out->get_conf = icom_network_get_conf;
     out->stream_open = icom_network_stream_open;
     out->stream_close = icom_network_stream_close;
+    out->stream_drain = icom_network_stream_drain;
 
     {
         /* rig_caps.stream_caps is a pointer; fill the caller's per-model buffer

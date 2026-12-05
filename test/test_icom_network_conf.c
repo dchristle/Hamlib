@@ -656,8 +656,123 @@ void test_comm_reason_strings(void)
     TEST_CHECK(strcmp(rig_strcommreason(0x99), "") == 0);
 }
 
+static void check_control_type_is_instance_local(const char *name,
+        const char *const *values, size_t count)
+{
+    RIG *configured = rig_init(RIG_MODEL_IC9700NET);
+    RIG *existing = rig_init(RIG_MODEL_IC9700NET);
+    TEST_ASSERT(configured != NULL && existing != NULL);
+    hamlib_token_t token = rig_token_lookup(configured, name);
+    TEST_ASSERT(token != RIG_CONF_END);
+    char original[64], actual[64];
+    TEST_ASSERT(rig_get_conf2(configured, token, original, sizeof(original)) == RIG_OK);
+    ptt_type_t default_ptt = configured->caps->ptt_type;
+    dcd_type_t default_dcd = configured->caps->dcd_type;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        TEST_ASSERT(rig_set_conf(configured, token, values[i]) == RIG_OK);
+        TEST_CHECK(rig_get_conf2(configured, token, actual, sizeof(actual)) == RIG_OK);
+        TEST_CHECK(strcmp(actual, values[i]) == 0);
+        TEST_CHECK(configured->caps->ptt_type == default_ptt);
+        TEST_CHECK(configured->caps->dcd_type == default_dcd);
+        TEST_CHECK(rig_get_caps_int(RIG_MODEL_IC9700NET, RIG_CAPS_PTT_TYPE) == default_ptt);
+        TEST_CHECK(rig_get_conf2(existing, token, actual, sizeof(actual)) == RIG_OK);
+        TEST_CHECK(strcmp(actual, original) == 0);
+
+        RIG *subsequent = rig_init(RIG_MODEL_IC9700NET);
+        TEST_ASSERT(subsequent != NULL);
+        TEST_CHECK(rig_get_conf2(subsequent, token, actual, sizeof(actual)) == RIG_OK);
+        TEST_CHECK_(strcmp(actual, original) == 0,
+                    "%s override %s changed a later rig default to %s", name, values[i], actual);
+        rig_cleanup(subsequent);
+        TEST_ASSERT(rig_set_conf(configured, token, original) == RIG_OK);
+    }
+    rig_cleanup(configured);
+    rig_cleanup(existing);
+}
+
+void test_ptt_override_is_instance_local(void)
+{
+    const char *values[] = { "None", "DTR", "RTS", "Parallel", "CM108",
+                            "GPIO", "GPION", "RIG", "RIGMICDATA" };
+    check_control_type_is_instance_local("ptt_type", values,
+                                          sizeof(values) / sizeof(values[0]));
+}
+
+void test_dcd_override_is_instance_local(void)
+{
+    const char *values[] = { "None", "DSR", "CTS", "CD", "Parallel", "CM108",
+                            "GPIO", "GPION", "RIG" };
+    check_control_type_is_instance_local("dcd_type", values,
+                                          sizeof(values) / sizeof(values[0]));
+}
+
+static void test_tx_lead_config(void)
+{
+    RIG *rig = conf_rig_init();
+    char val[64];
+    hamlib_token_t token = rig_token_lookup(rig, "net_tx_lead_ms");
+    TEST_ASSERT(token == TOK_NET_TX_LEAD_MS);
+    TEST_CHECK(rig_get_conf2(rig, token, val, sizeof(val)) == RIG_OK);
+    TEST_CHECK(!strcmp(val, "0"));
+    const char *valid[] = {"100", "200", "0"};
+    const char *invalid[] = {"", "-100", "50", "100x", "100.0", "300"};
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i)
+    {
+        TEST_CHECK(rig_set_conf(rig, token, valid[i]) == RIG_OK);
+        TEST_CHECK(rig_get_conf2(rig, token, val, sizeof(val)) == RIG_OK);
+        TEST_CHECK(!strcmp(val, valid[i]));
+    }
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    { TEST_CHECK(rig_set_conf(rig, token, invalid[i]) == -RIG_EINVAL); }
+    rig_cleanup(rig);
+}
+
+static void test_tx_lead_frame_compatibility(void)
+{
+    static const struct { int lead, frame, valid; } cases[] =
+    {
+        {100, 20, 1}, {100, 46, 1}, {100, 47, 0}, {100, 49, 0},
+        {100, 50, 1}, {100, 69, 1}, {100, 70, 0}, {100, 80, 0},
+        {100, 100, 0}, {200, 47, 1}, {200, 48, 0}, {200, 50, 1},
+        {200, 59, 1}, {200, 60, 0}, {200, 66, 0}, {200, 67, 1},
+        {200, 79, 1}, {200, 80, 0}, {200, 99, 0}, {200, 100, 1}
+    };
+    RIG *rig = conf_rig_init();
+    char frame[16], lead[16], value[16];
+    for (int ms = 5; ms <= 100; ++ms)
+    {
+        snprintf(frame, sizeof(frame), "%d", ms);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == RIG_OK);
+    }
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        snprintf(frame, sizeof(frame), "%d", cases[i].frame);
+        snprintf(lead, sizeof(lead), "%d", cases[i].lead);
+        int expected = cases[i].valid ? RIG_OK : -RIG_ECONF;
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "0") == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == RIG_OK);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, lead) == expected);
+        TEST_MSG("frame first: lead=%s frame=%s", lead, frame);
+        TEST_ASSERT(rig_get_conf2(rig, TOK_NET_TX_LEAD_MS, value, sizeof(value)) == RIG_OK);
+        TEST_CHECK(!strcmp(value, cases[i].valid ? lead : "0"));
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, "20") == RIG_OK);
+        TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, lead) == RIG_OK);
+        TEST_CHECK(rig_set_conf(rig, TOK_NET_TX_FRAME_MS, frame) == expected);
+        TEST_MSG("lead first: lead=%s frame=%s", lead, frame);
+        TEST_ASSERT(rig_get_conf2(rig, TOK_NET_TX_FRAME_MS, value, sizeof(value)) == RIG_OK);
+        TEST_CHECK(!strcmp(value, cases[i].valid ? frame : "20"));
+    }
+    rig_cleanup(rig);
+}
+
 TEST_LIST =
 {
+    { "ptt_override_is_instance_local", test_ptt_override_is_instance_local },
+    { "dcd_override_is_instance_local", test_dcd_override_is_instance_local },
+    { "tx_lead_frame_compatibility", test_tx_lead_frame_compatibility },
+    { "tx_lead_config", test_tx_lead_config },
     { "defaults_after_init",          test_defaults_after_init },
     { "codec_index_roundtrip",        test_codec_index_roundtrip },
     { "adpcm_rejected",               test_adpcm_rejected },
