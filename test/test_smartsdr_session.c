@@ -1310,6 +1310,124 @@ void test_second_disconnect_fails_new_stream_while_meters_active(void)
 }
 
 
+/* Closing a failed stream from an earlier session after reconnect must not
+ * remove a replacement stream whose ID the radio reused. */
+void test_closing_stale_stream_after_reconnect_keeps_replacement(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct rig_state *rs;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *s1 = NULL, *s2 = NULL;
+    int waited;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000099");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    rs = state_of(rig);
+    priv = priv_of(rig);
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_RX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 24000;
+    cfg->channels = 2;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &s1) == RIG_OK);
+
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+
+    for (waited = 0; waited < 15000 && rs->comm_status != RIG_COMM_STATUS_OK;
+            waited += 100)
+    {
+        usleep(100 * 1000);
+    }
+
+    TEST_ASSERT(rs->comm_status == RIG_COMM_STATUS_OK);
+    TEST_ASSERT(!priv->session_lost);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_stream_close(rig, s1) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "stream remove 0x84000099"));
+    TEST_MSG("closing stale handle removed the replacement stream");
+
+    TEST_ASSERT(rig_stream_open(rig, cfg, &s2) == RIG_OK);
+    rig_stream_config_free(cfg);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_stream_close(rig, s2) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000099"));
+    TEST_MSG("closing active handle did not remove its stream");
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+/* Closing a stale TX stream after reconnect (including when a replacement
+ * session's TX state is active) must not unkey, remove the stream ID, or
+ * disable DAX on the replacement session. */
+void test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct rig_state *rs;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *tx = NULL;
+    uint64_t gen_before;
+    int waited;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x840000AA");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    rs = state_of(rig);
+    priv = priv_of(rig);
+    gen_before = priv->session_gen;
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 24000;
+    cfg->channels = 2;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+
+    for (waited = 0; waited < 15000 && rs->comm_status != RIG_COMM_STATUS_OK;
+            waited += 100)
+    {
+        usleep(100 * 1000);
+    }
+
+    TEST_ASSERT(rs->comm_status == RIG_COMM_STATUS_OK);
+    TEST_ASSERT(!priv->session_lost);
+    TEST_CHECK(priv->session_gen > gen_before);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "stream remove 0x840000AA"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
@@ -1331,5 +1449,7 @@ TEST_LIST =
     { "named_slice_is_not_swapped_for_another", test_named_slice_is_not_swapped_for_another },
     { "session_loss_wakes_indefinite_reader", test_session_loss_wakes_indefinite_reader },
     { "second_disconnect_fails_new_stream_while_meters_active", test_second_disconnect_fails_new_stream_while_meters_active },
+    { "closing_stale_stream_after_reconnect_keeps_replacement", test_closing_stale_stream_after_reconnect_keeps_replacement },
+    { "closing_stale_tx_stream_after_reconnect_skips_radio_cleanup", test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup },
     { NULL, NULL }
 };
