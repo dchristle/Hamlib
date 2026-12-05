@@ -1148,6 +1148,168 @@ void test_malformed_status_lines_leave_state_alone(void)
     smartsdr_mock_stop(&m);
 }
 
+struct blocking_rx_ctx
+{
+    RIG *rig;
+    rig_stream_t *stream;
+    int ret;
+    long elapsed_ms;
+};
+
+static void *blocking_rx_reader(void *arg)
+{
+    struct blocking_rx_ctx *ctx = arg;
+    float buf[256];
+    size_t nread = 0;
+    struct timespec t0, t1;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ctx->ret = rig_stream_read(ctx->rig, ctx->stream, buf, sizeof(buf),
+                               &nread, -1, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ctx->elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000
+                      + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    return NULL;
+}
+
+/* A reader already asleep in rig_stream_read(..., -1) must wake with -RIG_EIO
+ * and the disconnect reason when the session is lost. */
+void test_session_loss_wakes_indefinite_reader(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *stream = NULL;
+    struct blocking_rx_ctx ctx;
+    struct rig_stream_stats stats;
+    pthread_t th;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000000");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_RX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 24000;
+    cfg->channels = 2;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    ctx.rig = rig;
+    ctx.stream = stream;
+    ctx.ret = RIG_OK;
+    ctx.elapsed_ms = -1;
+    TEST_ASSERT(pthread_create(&th, NULL, blocking_rx_reader, &ctx) == 0);
+
+    usleep(50 * 1000);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    pthread_join(th, NULL);
+
+    TEST_CHECK(ctx.ret == -RIG_EIO);
+    TEST_MSG("blocked reader returned %d (%s), expected -RIG_EIO",
+             ctx.ret, rigerror(ctx.ret));
+    TEST_CHECK_(ctx.elapsed_ms < 2500,
+                "blocked reader woke after %ld ms", ctx.elapsed_ms);
+
+    TEST_CHECK(rig_stream_get_stats(rig, stream, &stats) == RIG_OK);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_MSG("fail_reason=%u, expected LINK_TIMEOUT (%u)",
+             stats.fail_reason, (unsigned)RIG_COMM_REASON_LINK_TIMEOUT);
+
+    rig_stream_close(rig, stream);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+/* When metering keeps the shared UDP dispatcher alive across a reconnect, a
+ * second session loss must still fail a newly opened stream instead of leaving
+ * the dispatcher's one-shot failed_all latch stuck. */
+void test_second_disconnect_fails_new_stream_while_meters_active(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct rig_state *rs;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *s1 = NULL, *s2 = NULL;
+    value_t level;
+    float buf[256];
+    size_t nread = 0;
+    int waited, attempt, ret = RIG_OK;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    rs = state_of(rig);
+    priv = priv_of(rig);
+
+    /* Start metering so udp_users stays > 0 across stream close/reconnect. */
+    (void)rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_STRENGTH, &level);
+
+    cfg->type = RIG_STREAM_TYPE_AUDIO_RX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 24000;
+    cfg->channels = 2;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &s1) == RIG_OK);
+
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+
+    for (attempt = 0; attempt < 20 && ret != -RIG_EIO; attempt++)
+    {
+        nread = 0;
+        ret = rig_stream_read(rig, s1, buf, sizeof(buf), &nread, 250, NULL);
+    }
+
+    TEST_CHECK(ret == -RIG_EIO);
+    rig_stream_close(rig, s1);
+
+    for (waited = 0; waited < 15000 && rs->comm_status != RIG_COMM_STATUS_OK;
+            waited += 100)
+    {
+        usleep(100 * 1000);
+    }
+
+    TEST_ASSERT(rs->comm_status == RIG_COMM_STATUS_OK);
+    TEST_ASSERT(!priv->session_lost);
+
+    /* Immediately reopen and disconnect without waiting for the UDP
+     * dispatcher's recvfrom() timeout to observe the healthy window. */
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+    TEST_ASSERT(rig_stream_open(rig, cfg, &s2) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    smartsdr_session_lost(rig, RIG_COMM_REASON_SOCKET_ERROR);
+    ret = RIG_OK;
+
+    for (attempt = 0; attempt < 20 && ret != -RIG_EIO; attempt++)
+    {
+        nread = 0;
+        ret = rig_stream_read(rig, s2, buf, sizeof(buf), &nread, 250, NULL);
+    }
+
+    TEST_CHECK(ret == -RIG_EIO);
+    TEST_MSG("second stream returned %d (%s) after second disconnect",
+             ret, rigerror(ret));
+
+    rig_stream_close(rig, s2);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
@@ -1167,5 +1329,7 @@ TEST_LIST =
     { "open_fails_when_a_step_is_refused",    test_open_fails_when_a_step_is_refused },
     { "slice_adopted_when_none_was_named",    test_slice_adopted_when_none_was_named },
     { "named_slice_is_not_swapped_for_another", test_named_slice_is_not_swapped_for_another },
+    { "session_loss_wakes_indefinite_reader", test_session_loss_wakes_indefinite_reader },
+    { "second_disconnect_fails_new_stream_while_meters_active", test_second_disconnect_fails_new_stream_while_meters_active },
     { NULL, NULL }
 };

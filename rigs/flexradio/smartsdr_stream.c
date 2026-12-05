@@ -2050,9 +2050,16 @@ static void smartsdr_dispatch_to_stream(struct smartsdr_stream_state *ss,
 /* Nothing more will arrive once the radio is gone, so fail every open buffer
  * and let readers see -RIG_EIO rather than wait out a timeout that will never
  * be satisfied. */
-static void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv)
+void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv)
 {
+    unsigned reason;
     int i;
+
+    smartsdr_state_lock(priv);
+    reason = priv->session_lost_reason != RIG_COMM_REASON_NONE
+             ? priv->session_lost_reason
+             : RIG_COMM_REASON_SOCKET_ERROR;
+    smartsdr_state_unlock(priv);
 
     rig_debug(RIG_DEBUG_ERR, "%s: session lost, failing open streams\n",
               __func__);
@@ -2062,7 +2069,7 @@ static void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv)
     {
         if (priv->rx_streams[i])
         {
-            priv->rx_streams[i]->stream->ringbuf.failed = 1;
+            stream_mark_failed(priv->rx_streams[i]->stream, reason);
         }
     }
 
@@ -2103,7 +2110,7 @@ static void *smartsdr_dispatch_thread(void *arg)
     uint8_t pkt_buf[8192];
     float sample_buf[4096];
     int64_t last_nudge_s = 0;
-    int failed_all = 0;
+    uint64_t last_loss_seq = 0;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: dispatch thread started\n", __func__);
 
@@ -2115,11 +2122,18 @@ static void *smartsdr_dispatch_thread(void *arg)
         struct smartsdr_stream_state *ss = NULL;
         int nbytes;
         int i;
+        int lost;
+        uint64_t loss_seq;
 
-        if (priv->session_lost && !failed_all)
+        smartsdr_state_lock(priv);
+        lost = priv->session_lost;
+        loss_seq = priv->session_loss_seq;
+        smartsdr_state_unlock(priv);
+
+        if (lost && loss_seq != last_loss_seq)
         {
             smartsdr_fail_open_streams(priv);
-            failed_all = 1;
+            last_loss_seq = loss_seq;
         }
 
         if (priv->nat_traversal)
@@ -2250,9 +2264,13 @@ static void *smartsdr_tx_thread(void *arg)
          * writer is told instead of filling it forever. */
         if (priv->session_lost)
         {
+            unsigned reason = priv->session_lost_reason != RIG_COMM_REASON_NONE
+                              ? priv->session_lost_reason
+                              : RIG_COMM_REASON_SOCKET_ERROR;
+
             rig_debug(RIG_DEBUG_ERR, "%s: session lost, failing the stream\n",
                       __func__);
-            stream->ringbuf.failed = 1;
+            stream_mark_failed(stream, reason);
             break;
         }
 

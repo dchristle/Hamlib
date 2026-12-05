@@ -54,6 +54,7 @@
 #include "smartsdr_rig.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
+#include "smartsdr_stream.h"
 
 static int smartsdr_parse_S(RIG *rig, char *s);
 
@@ -944,19 +945,29 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
 
+    smartsdr_state_lock(priv);
+
     if (priv->session_lost)
     {
+        smartsdr_state_unlock(priv);
         return;
     }
 
     priv->session_lost_reason = reason;
     priv->session_lost = 1;
+    priv->session_loss_seq++;
+    smartsdr_state_unlock(priv);
 
     /* Reason before status: an application polls the status and then reads
      * the reason, so writing them the other way round lets it pair a fresh
      * status with the previous reason. */
     STATE(rig)->comm_reason = (rig_comm_reason_t)reason;
     STATE(rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+
+    /* Fail open RX streams immediately rather than waiting for the UDP
+     * dispatcher's recvfrom() timeout or risking a rapid reconnect/disconnect
+     * cycle slipping past a boolean latch. */
+    smartsdr_fail_open_streams(priv);
 
     rig_debug(RIG_DEBUG_ERR, "%s: lost the radio: %s\n", __func__,
               rig_strcommreason((rig_comm_reason_t)reason));

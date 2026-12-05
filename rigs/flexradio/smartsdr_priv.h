@@ -228,6 +228,7 @@ struct smartsdr_priv_data
      * a reader gets an error instead of waiting forever. */
     HAMLIB_ATOMIC int session_lost;
     unsigned session_lost_reason;       /* RIG_COMM_REASON_* */
+    uint64_t session_loss_seq;          /* Incremented on each session loss */
     uint8_t auto_reconnect;             /* config: rebuild the session on loss */
     HAMLIB_ATOMIC int reconnect_running;
     HAMLIB_ATOMIC int stop_reconnect;
