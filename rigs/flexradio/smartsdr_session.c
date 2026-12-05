@@ -234,7 +234,23 @@ static void smartsdr_control_dispatch(RIG *rig, char *line)
     {
         smartsdr_reply_deliver(priv, line);
     }
-    else if (line[0] == 'V' || line[0] == 'H' || line[0] == 'M')
+    else if (line[0] == 'H')
+    {
+        char *end = NULL;
+        unsigned long h = strtoul(line + 1, &end, 16);
+
+        if (end != line + 1
+                && (*end == '\0' || *end == '\r' || *end == '\n'
+                    || *end == ' ' || *end == '.'))
+        {
+            smartsdr_state_lock(priv);
+            priv->client_handle = (uint32_t)h;
+            smartsdr_state_unlock(priv);
+        }
+
+        rig_debug(RIG_DEBUG_TRACE, "%s: banner %s\n", __func__, line);
+    }
+    else if (line[0] == 'V' || line[0] == 'M')
     {
         rig_debug(RIG_DEBUG_TRACE, "%s: banner %s\n", __func__, line);
     }
@@ -1373,13 +1389,6 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         priv->slice_pan_id = np;
     }
 
-    p = strstr(s, "client_handle=");
-
-    if (p != NULL)
-    {
-        priv->client_handle = (uint32_t)strtoul(p + 14, NULL, 0);
-    }
-
     if (priv->props[SMARTSDR_P_RF_FREQUENCY].seen)
     {
         mirror_freq = 1;
@@ -1432,6 +1441,7 @@ static int smartsdr_reestablish(RIG *rig)
      * old session cannot issue teardown commands on the new one. */
     smartsdr_state_lock(priv);
     priv->session_gen++;
+    priv->client_handle = 0;
     smartsdr_state_unlock(priv);
 
     pthread_mutex_lock(&priv->tcp_mutex);

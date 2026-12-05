@@ -1428,6 +1428,60 @@ void test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup(void)
 }
 
 
+/* Slice status carrying another multiFLEX client's client_handle= must not
+ * overwrite this connection's own handle learned from the H<hex> banner. */
+void test_own_client_handle_survives_other_client_slice_status(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+    uint32_t expected_handle = (uint32_t)strtoul(SMARTSDR_MOCK_HANDLE, NULL, 16);
+    char expected_iq_cmd[64];
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000010");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    TEST_CHECK(priv->client_handle == expected_handle);
+    TEST_MSG("initial client_handle=0x%x, expected 0x%x",
+             (unsigned)priv->client_handle, (unsigned)expected_handle);
+
+    smartsdr_mock_push_status(&m,
+                              "slice 0 in_use=1 RF_frequency=14.100000 "
+                              "client_handle=0xDEADBEEF index_letter=A mode=USB");
+    pump(rig);
+
+    TEST_CHECK(priv->client_handle == expected_handle);
+    TEST_MSG("client_handle overwritten to 0x%x by slice status",
+             (unsigned)priv->client_handle);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &iq) == RIG_OK);
+    rig_stream_config_free(cfg);
+
+    snprintf(expected_iq_cmd, sizeof(expected_iq_cmd),
+             "client_handle=0x%x", (unsigned)expected_handle);
+    TEST_CHECK(smartsdr_mock_saw(&m, expected_iq_cmd));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "client_handle=0xdeadbeef"));
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
@@ -1451,5 +1505,6 @@ TEST_LIST =
     { "second_disconnect_fails_new_stream_while_meters_active", test_second_disconnect_fails_new_stream_while_meters_active },
     { "closing_stale_stream_after_reconnect_keeps_replacement", test_closing_stale_stream_after_reconnect_keeps_replacement },
     { "closing_stale_tx_stream_after_reconnect_skips_radio_cleanup", test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup },
+    { "own_client_handle_survives_other_client_slice_status", test_own_client_handle_survives_other_client_slice_status },
     { NULL, NULL }
 };
