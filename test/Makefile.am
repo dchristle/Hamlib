@@ -93,7 +93,7 @@ test_smartsdr_stream_SOURCES = test_smartsdr_stream.c
 test_smartsdr_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/rigs/flexradio
 test_smartsdr_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_smartsdr_stream_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
-test_smartsdr_stream_DEPENDENCIES = $(top_builddir)/simulators/simflex$(EXEEXT)
+EXTRA_test_smartsdr_stream_DEPENDENCIES = $(top_builddir)/simulators/simflex$(EXEEXT)
 
 test_rigctld_commands_SOURCES = test_rigctld_commands.c \
     $(top_srcdir)/tests/rigctl_parse.c \
