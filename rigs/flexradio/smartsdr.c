@@ -32,6 +32,7 @@
 #include "smartsdr_conf.h"
 #include "smartsdr_level.h"
 #include "smartsdr_priv.h"
+#include "smartsdr_props.h"
 #include "smartsdr_rig.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
@@ -393,6 +394,10 @@ static int smartsdr_open_session(RIG *rig)
     {
         (void)smartsdr_spectrum_start(rig);
     }
+
+    smartsdr_state_lock(priv);
+    priv->session_gen++;
+    smartsdr_state_unlock(priv);
 
     return smartsdr_session_start_threads(rig);
 }

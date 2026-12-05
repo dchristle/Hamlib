@@ -1427,7 +1427,13 @@ static int smartsdr_reestablish(RIG *rig)
 
     /* Replacing the socket has to exclude anyone mid-transaction, so hold the
      * same lock the transaction layer uses. It cannot be held across the
-     * registration below, which takes it for every command. */
+     * registration below, which takes it for every command. Advance
+     * session_gen before swapping the socket so any concurrent close from the
+     * old session cannot issue teardown commands on the new one. */
+    smartsdr_state_lock(priv);
+    priv->session_gen++;
+    smartsdr_state_unlock(priv);
+
     pthread_mutex_lock(&priv->tcp_mutex);
     network_close(rp);
     retval = port_open(rp);
@@ -1482,6 +1488,7 @@ static int smartsdr_reestablish(RIG *rig)
     }
 
     smartsdr_query_info(rig);
+
     return RIG_OK;
 }
 

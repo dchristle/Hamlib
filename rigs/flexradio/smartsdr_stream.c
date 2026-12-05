@@ -869,6 +869,10 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
     ss->dax_channel = priv->slicenum + 1;
     ss->burst_ptt = (stream->caps_flags & RIG_STREAM_CAP_BURST_PTT) != 0;
 
+    smartsdr_state_lock(priv);
+    ss->session_gen = priv->session_gen;
+    smartsdr_state_unlock(priv);
+
     /* Resolve the radio IP before UDP registration so the nudge reaches the
      * correct address. */
     retval = smartsdr_resolve_radio_udp_addr(rig);
@@ -960,6 +964,18 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
     return RIG_OK;
 }
 
+static int smartsdr_stream_session_current(
+    struct smartsdr_priv_data *priv,
+    const struct smartsdr_stream_state *ss)
+{
+    int current;
+
+    smartsdr_state_lock(priv);
+    current = (ss->session_gen == priv->session_gen) && !priv->session_lost;
+    smartsdr_state_unlock(priv);
+    return current;
+}
+
 int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -1003,29 +1019,38 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
 
         /* A burst this stream keyed and never ended -- closed mid-burst, or
          * written without an EOB -- would otherwise leave the radio on the
-         * air with nothing feeding it. A lost session has nothing to unkey. */
-        if (ss->tx_ptt_keyed && !priv->session_lost)
+         * air with nothing feeding it. Re-check session generation after
+         * joining so a concurrent reconnect is never unkeyed. */
+        if (ss->tx_ptt_keyed)
         {
-            rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+            if (smartsdr_stream_session_current(priv, ss))
+            {
+                rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+            }
+
             ss->tx_ptt_keyed = 0;
         }
     }
 
-    /* Remove stream on radio */
-    snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
-
-    (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+    if (smartsdr_stream_session_current(priv, ss))
+    {
+        /* Remove stream on radio */
+        snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
+        (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+    }
 
     /* If we created a panadapter, remove it */
-    if (ss->pan_created_by_us && ss->pan_id != 0)
+    if (ss->pan_created_by_us && ss->pan_id != 0
+            && smartsdr_stream_session_current(priv, ss))
     {
         snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
         (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
     }
 
-    /* Hand the microphone back: leaving the radio on DAX would silence the
-     * operator's own transmit once this stream is gone. */
-    if (!stream_type_is_rx(stream->type) && priv->tx_dax_enabled)
+    /* Hand the microphone back: leaving the radio on DAX would silence
+     * the operator's own transmit once this stream is gone. */
+    if (!stream_type_is_rx(stream->type) && priv->tx_dax_enabled
+            && smartsdr_stream_session_current(priv, ss))
     {
         (void)smartsdr_transaction_resp(rig, "transmit set dax=0", NULL, 0);
         priv->tx_dax_enabled = 0;

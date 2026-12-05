@@ -98,6 +98,7 @@ struct smartsdr_stream_state
      * Touched only by the TX thread. */
     struct rig_stream_tx_target tx_next;
     int tx_next_valid;
+    uint64_t session_gen;               /* Session generation that owns it */
     /* TX: an SOB keyed PTT that no EOB has released yet. Written by the TX
      * thread; close reads it only after joining that thread. */
     int tx_ptt_keyed;
@@ -229,6 +230,7 @@ struct smartsdr_priv_data
     HAMLIB_ATOMIC int session_lost;
     unsigned session_lost_reason;       /* RIG_COMM_REASON_* */
     uint64_t session_loss_seq;          /* Incremented on each session loss */
+    uint64_t session_gen;               /* Incremented on each open/reconnect */
     uint8_t auto_reconnect;             /* config: rebuild the session on loss */
     HAMLIB_ATOMIC int reconnect_running;
     HAMLIB_ATOMIC int stop_reconnect;
