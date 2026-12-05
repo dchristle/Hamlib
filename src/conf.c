@@ -833,15 +833,15 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 
         /* Stored as RIG_RESAMPLE_* + 1 so a zeroed state means "unset"
          * (built-in medium). Applied to pipelines created afterwards. */
-        if (strcmp(val, "BEST") == 0)
+        if (strcasecmp(val, "BEST") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_BEST + 1;
         }
-        else if (strcmp(val, "MEDIUM") == 0)
+        else if (strcasecmp(val, "MEDIUM") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_MEDIUM + 1;
         }
-        else if (strcmp(val, "FAST") == 0)
+        else if (strcasecmp(val, "FAST") == 0)
         {
             rs->stream_resample_quality = RIG_RESAMPLE_FAST + 1;
         }
