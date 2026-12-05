@@ -236,6 +236,7 @@ int smartsdr_init(RIG *rig)
     /* calloc would otherwise mean "slice A" and "we created slice 0". */
     priv->split_slice_override = -1;
     priv->split_created_slice = -1;
+    priv->split_tx_slice = -1;
     /* calloc's 0 is stdin, which is a real fd to close by mistake. */
     priv->udp_sock = -1;
     priv->opened_slice = -1;

@@ -211,6 +211,7 @@ struct smartsdr_priv_data
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
     struct smartsdr_slice_info slices[SMARTSDR_MAX_SLICES];
     int split_created_slice;            /* slice we created for split, else -1 */
+    int split_tx_slice;                 /* TX slice selected for split, else -1 */
     int opened_slice;                   /* slice we created at open, else -1 */
     uint8_t slice_explicit;             /* the slice was named, not defaulted */
     uint8_t slice_missing_fails;        /* config: fail open instead of creating */
