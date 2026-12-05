@@ -23,6 +23,10 @@
  * arrives from the radio reaching a reader, what a missing packet looks like,
  * and what happens when two streams are open at once. */
 
+#ifdef HAVE_CONFIG_H
+#  include "hamlib/config.h"
+#endif
+
 #include "acutest.h"
 
 #include <stdio.h>
@@ -36,6 +40,7 @@
 #include <hamlib/riglist.h>
 
 #include "smartsdr_mock.h"
+#include "stream.h"
 
 #define MOCK_TIMEOUT_MS   "300"
 #define MOCK_LIVENESS_MS  "5000"
@@ -1455,6 +1460,76 @@ void test_hardware_time_names_its_source(void)
 }
 
 
+#ifdef HAVE_SAMPLERATE
+/* Opening 24 kHz native audio at 12 kHz client rate must scale each RX time
+ * anchor once inside rig_stream_push_time_anchor(), not twice. */
+void test_resampled_rx_anchors_scale_once(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *st;
+    uint64_t idx1 = 0, idx2 = 0;
+    int anchor_count = 0;
+    int i;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000000");
+
+    rig = open_on_mock(&m);
+    st = open_stream(rig, RIG_STREAM_TYPE_AUDIO_RX, 12000, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(st != NULL);
+    TEST_CHECK(rig_stream_get_conversions(st) == RIG_STREAM_CONV_RATE);
+    TEST_CHECK(smartsdr_mock_wait_udp(&m, 2000));
+
+    /* 65 packets * 128 native pairs -> packet 64 anchors at native 8192 (client 4096).
+     * Then skip seq 1 to force a 1-packet gap -> packet 66 anchors at native 8448 (client 4224). */
+    for (i = 0; i < 65; i++)
+    {
+        smartsdr_mock_send_samples(&m, AUDIO_STREAM_ID, PCC_AUDIO_F32,
+                                   (uint8_t)(i & 0x0F), PKT_FLOATS);
+        usleep(1000);
+    }
+
+    smartsdr_mock_send_samples(&m, AUDIO_STREAM_ID, PCC_AUDIO_F32,
+                               (uint8_t)((66) & 0x0F), PKT_FLOATS);
+
+    for (i = 0; i < 100; i++)
+    {
+        pthread_mutex_lock(&st->ringbuf.lock);
+        anchor_count = st->anchor_count;
+        pthread_mutex_unlock(&st->ringbuf.lock);
+
+        if (anchor_count >= 3)
+        {
+            break;
+        }
+
+        usleep(10 * 1000);
+    }
+
+    pthread_mutex_lock(&st->ringbuf.lock);
+    TEST_ASSERT(st->anchor_count >= 3);
+    idx1 = st->anchors[1].sample_index;
+    idx2 = st->anchors[2].sample_index;
+    pthread_mutex_unlock(&st->ringbuf.lock);
+
+    TEST_CHECK(idx1 == 4096);
+    TEST_MSG("64-packet anchor at sample_index=%llu, expected 4096",
+             (unsigned long long)idx1);
+    TEST_CHECK(idx2 == 4224);
+    TEST_MSG("post-gap anchor at sample_index=%llu, expected 4224",
+             (unsigned long long)idx2);
+
+    rig_stream_close(rig, st);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+#endif
+
+
 TEST_LIST =
 {
     { "iq_samples_are_little_endian_and_normalised", test_iq_samples_are_little_endian_and_normalised },
@@ -1477,5 +1552,8 @@ TEST_LIST =
     { "a_mono_request_maps_channels",       test_a_mono_request_maps_channels },
     { "streams_can_be_cycled_from_two_threads", test_streams_can_be_cycled_from_two_threads },
     { "hardware_time_names_its_source",     test_hardware_time_names_its_source },
+#ifdef HAVE_SAMPLERATE
+    { "resampled_rx_anchors_scale_once",    test_resampled_rx_anchors_scale_once },
+#endif
     { NULL, NULL }
 };

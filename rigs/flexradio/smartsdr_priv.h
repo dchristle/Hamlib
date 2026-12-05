@@ -92,6 +92,7 @@ struct smartsdr_stream_state
     uint8_t timeline_have_prev;         /* a stamp to compare the next against */
     int seq_initialized;                /* 0 until first packet received */
     uint32_t anchor_pkt_counter;        /* RX: host-anchor cadence counter */
+    uint64_t rx_native_samples;         /* RX: native frames delivered + gaps */
     uint64_t tx_consumed;               /* TX: frames consumed (pairs) */
     int burst_ptt;                      /* TX: SOB/EOB keys PTT (from caps) */
     /* TX: the next burst target, popped ahead so a frame can stop at it.

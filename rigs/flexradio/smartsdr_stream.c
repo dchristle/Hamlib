@@ -1789,7 +1789,8 @@ static void smartsdr_absorb_pan_fft(RIG *rig, uint32_t stream_id,
  * zero-filled so the timeline stays continuous and the hole is heard as brief
  * silence, while an I/Q reader is told outright, because invented samples would
  * corrupt the phase a demodulator tracks. */
-static void smartsdr_stream_fill_gap(struct rig_stream *stream,
+static void smartsdr_stream_fill_gap(struct smartsdr_stream_state *ss,
+                                     struct rig_stream *stream,
                                      const struct vita49_header *hdr,
                                      unsigned missing_packets,
                                      int payload_bytes,
@@ -1804,13 +1805,15 @@ static void smartsdr_stream_fill_gap(struct rig_stream *stream,
                             ? (size_t)payload_bytes * 4
                             : (size_t)payload_bytes;
     size_t gap_bytes = (size_t)missing_packets * out_per_packet;
+    uint64_t gap_frames = (uint64_t)(gap_bytes / (2 * sizeof(float)));
     size_t remaining;
 
     if (stream_type_is_iq(stream->type))
     {
-        uint64_t lost = gap_bytes / (2 * sizeof(float));
+        uint64_t lost = gap_frames;
 
         rig_stream_mark_gap(stream, lost);
+        ss->rx_native_samples += lost;
         rig_debug(RIG_DEBUG_VERBOSE, "%s: IQ gap of %u packets (%llu samples)\n",
                   __func__, missing_packets, (unsigned long long)lost);
         return;
@@ -1829,14 +1832,16 @@ static void smartsdr_stream_fill_gap(struct rig_stream *stream,
         remaining -= chunk;
     }
 
+    ss->rx_native_samples += gap_frames;
     stream->gap_count++;
     rig_debug(RIG_DEBUG_VERBOSE, "%s: gap of %u packets, zero-filled %lu bytes\n",
               __func__, missing_packets, (unsigned long)gap_bytes);
 }
 
 /* One payload, converted to what the ring carries and handed over. The radio
- * announces the layout in the packet class code. */
-static void smartsdr_stream_write_payload(struct rig_stream *stream,
+ * announces the layout in the packet class code. Returns native sample frames
+ * delivered. */
+static uint64_t smartsdr_stream_write_payload(struct rig_stream *stream,
         const struct vita49_header *hdr,
         const uint8_t *payload, int payload_bytes,
         float *sample_buf, size_t sample_buf_floats)
@@ -1858,7 +1863,7 @@ static void smartsdr_stream_write_payload(struct rig_stream *stream,
         vita49_convert_s16_to_f32_stereo(payload, sample_buf, num_mono);
         (void)stream_backend_write(stream, (const void *)sample_buf,
                                    num_mono * 2 * sizeof(float));
-        return;
+        return (uint64_t)num_mono;
     }
 
     /* DAX I/Q. Measured on a FLEX-8400M: these carry float32 in *little*
@@ -1878,7 +1883,7 @@ static void smartsdr_stream_write_payload(struct rig_stream *stream,
         vita49_convert_daxiq_float32(payload, sample_buf, num_samples);
         (void)stream_backend_write(stream, (const void *)sample_buf,
                                    num_samples * sizeof(float));
-        return;
+        return (uint64_t)(num_samples / 2);
 
     /* Float32 interleaved, big-endian: stereo audio, and simflex's I/Q, which
      * it sends under the audio PCC. Anything unrecognised is treated the same
@@ -1895,7 +1900,7 @@ static void smartsdr_stream_write_payload(struct rig_stream *stream,
         vita49_swap_float32(payload, sample_buf, num_samples);
         (void)stream_backend_write(stream, (const void *)sample_buf,
                                    num_samples * sizeof(float));
-        return;
+        return (uint64_t)(num_samples / 2);
     }
 }
 
@@ -1915,7 +1920,7 @@ static void smartsdr_stream_push_anchor(struct smartsdr_stream_state *ss,
     int push = 0;
 
     memset(&anchor, 0, sizeof(anchor));
-    anchor.sample_index = rig_stream_get_samples_written(stream);
+    anchor.sample_index = ss->rx_native_samples;
 
     if (priv->gpsdo_present
             && (phdr->tsi == VITA49_TSI_UTC || phdr->tsi == VITA49_TSI_GPS)
@@ -2043,7 +2048,7 @@ static void smartsdr_dispatch_to_stream(struct smartsdr_stream_state *ss,
 
         if (gap_hit)
         {
-            smartsdr_stream_fill_gap(stream, &hdr, missing_packets,
+            smartsdr_stream_fill_gap(ss, stream, &hdr, missing_packets,
                                      payload_bytes, sample_buf,
                                      sample_buf_bytes);
         }
@@ -2063,10 +2068,11 @@ static void smartsdr_dispatch_to_stream(struct smartsdr_stream_state *ss,
 
         smartsdr_stream_push_anchor(ss, stream, priv, &hdr, gap_hit);
 
-        smartsdr_stream_write_payload(stream, &hdr,
-                                      pkt_buf + VITA49_HEADER_BYTES,
-                                      payload_bytes, sample_buf,
-                                      sample_buf_floats);
+        ss->rx_native_samples += smartsdr_stream_write_payload(
+                                     stream, &hdr,
+                                     pkt_buf + VITA49_HEADER_BYTES,
+                                     payload_bytes, sample_buf,
+                                     sample_buf_floats);
     }
 
 }
