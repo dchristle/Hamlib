@@ -33,12 +33,22 @@
 
 #include <hamlib/rig.h>
 #include <hamlib/riglist.h>
+#include <hamlib/rig_state.h>
 
 #include "smartsdr_mock.h"
+#include "smartsdr_priv.h"
+#include "smartsdr_props.h"
 #include "smartsdr_slice.h"
 
 #define MOCK_TIMEOUT_MS   "300"
 #define MOCK_LIVENESS_MS  "5000"
+
+
+static struct smartsdr_priv_data *priv_of(RIG *rig)
+{
+    struct rig_state *rs = (struct rig_state *)rig_data_pointer(rig, RIG_PTRX_STATE);
+    return (struct smartsdr_priv_data *)rs->priv;
+}
 
 
 static RIG *open_on_mock(struct smartsdr_mock *m)
@@ -337,6 +347,173 @@ void test_split_mode_without_a_width_leaves_the_filters_alone(void)
 }
 
 
+/* Enabling split when another slice already holds TX must preserve that
+ * slice as the TX target through subsequent PTT, and disabling split must
+ * update local TX state immediately without removing a pre-existing slice. */
+void test_split_on_preserves_existing_tx_slice_through_ptt(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    split_t split = RIG_SPLIT_ON;
+    vfo_t tx_vfo = RIG_VFO_SUB;
+    int waited, ready = 0;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+
+    rig = open_on_mock(&m);
+    priv = priv_of(rig);
+
+    smartsdr_mock_push_status(&m, "slice 0 tx=0");
+    smartsdr_mock_push_status(&m,
+                              "slice 1 in_use=1 RF_frequency=14.200000 "
+                              "index_letter=B mode=USB tx=1 active=0");
+
+    for (waited = 0; waited < 1000 && !ready; waited += 10)
+    {
+        usleep(10 * 1000);
+        smartsdr_state_lock(priv);
+        ready = priv->slices[1].in_use && smartsdr_tx_slice(priv) == 1;
+        smartsdr_state_unlock(priv);
+    }
+
+    TEST_ASSERT(ready);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
+    TEST_MSG("PTT reclaimed slice 0 instead of preserving pre-existing split slice 1");
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_MAIN) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 tx=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo)
+               == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+    TEST_MSG("split still read ON immediately after split-off");
+
+    close_on_mock(rig, &m);
+}
+
+
+/* Removing a slice (in_use=0) must clear its stale tx flag and drop it from
+ * smartsdr_tx_slice(). */
+void test_removed_slice_clears_stale_tx_flag(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    int waited, ready = 0;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+
+    rig = open_on_mock(&m);
+    priv = priv_of(rig);
+
+    smartsdr_mock_push_status(&m, "slice 0 tx=0");
+    smartsdr_mock_push_status(&m,
+                              "slice 1 in_use=1 RF_frequency=14.200000 "
+                              "index_letter=B mode=USB tx=1 active=0");
+
+    for (waited = 0; waited < 1000 && !ready; waited += 10)
+    {
+        usleep(10 * 1000);
+        smartsdr_state_lock(priv);
+        ready = priv->slices[1].in_use && smartsdr_tx_slice(priv) == 1;
+        smartsdr_state_unlock(priv);
+    }
+
+    TEST_ASSERT(ready);
+
+    smartsdr_state_lock(priv);
+    TEST_CHECK(smartsdr_tx_slice(priv) == 1);
+    smartsdr_slice_info_absorb(priv, 1, "slice 1 in_use=0");
+    TEST_CHECK(priv->slices[1].tx == 0);
+    TEST_CHECK(smartsdr_tx_slice(priv) != 1);
+    smartsdr_state_unlock(priv);
+
+    close_on_mock(rig, &m);
+}
+
+
+/* If SmartSDR GUI moves tx=1 to a third slice while this rig is split on B,
+ * split frequency tuning and PTT must still resolve the same slice instead of
+ * tuning C and transmitting on B. */
+void test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    int waited, ready = 0;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+
+    rig = open_on_mock(&m);
+    priv = priv_of(rig);
+
+    smartsdr_mock_push_status(&m, "slice 0 tx=0");
+    smartsdr_mock_push_status(&m,
+                              "slice 1 in_use=1 RF_frequency=14.200000 "
+                              "index_letter=B mode=USB tx=1 active=0");
+
+    for (waited = 0; waited < 1000 && !ready; waited += 10)
+    {
+        usleep(10 * 1000);
+        smartsdr_state_lock(priv);
+        ready = priv->slices[1].in_use && smartsdr_tx_slice(priv) == 1;
+        smartsdr_state_unlock(priv);
+    }
+
+    TEST_ASSERT(ready);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) == RIG_OK);
+
+    /* GUI moves TX to slice 2 (C) while Hamlib's split slice is 1 (B). */
+    smartsdr_mock_push_status(&m, "slice 1 tx=0");
+    smartsdr_mock_push_status(&m,
+                              "slice 2 in_use=1 RF_frequency=14.300000 "
+                              "index_letter=C mode=USB tx=1 active=0");
+
+    ready = 0;
+
+    for (waited = 0; waited < 1000 && !ready; waited += 10)
+    {
+        usleep(10 * 1000);
+        smartsdr_state_lock(priv);
+        ready = priv->slices[2].in_use && priv->slices[2].tx;
+        smartsdr_state_unlock(priv);
+    }
+
+    TEST_ASSERT(ready);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14251000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.251000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 2"));
+    TEST_MSG("split tuning targeted slice 2 while PTT targets slice 1");
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "split_mode_sends_the_width_after_the_mode", test_split_mode_sends_the_width_after_the_mode },
@@ -349,5 +526,8 @@ TEST_LIST =
     { "split_off_returns_the_transmitter_and_the_slice", test_split_off_returns_the_transmitter_and_the_slice },
     { "split_off_leaves_a_slice_it_did_not_create", test_split_off_leaves_a_slice_it_did_not_create },
     { "split_freq_tunes_the_transmit_slice", test_split_freq_tunes_the_transmit_slice },
+    { "split_on_preserves_existing_tx_slice_through_ptt", test_split_on_preserves_existing_tx_slice_through_ptt },
+    { "removed_slice_clears_stale_tx_flag", test_removed_slice_clears_stale_tx_flag },
+    { "split_freq_and_ptt_stay_aligned_after_gui_moves_tx", test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx },
     { NULL, NULL }
 };
