@@ -205,7 +205,7 @@ struct smartsdr_priv_data
     HAMLIB_ATOMIC uint32_t slice_pan_id; /* From slice status pan= (0 if none) */
     HAMLIB_ATOMIC uint32_t slice_waterfall_id; /* display pan status waterfall= */
     HAMLIB_ATOMIC uint32_t pan_waterfall_bind_pan_id; /* awaiting waterfall */
-    uint32_t client_handle;             /* From slice status client_handle= (TCP API) */
+    uint32_t client_handle;             /* From H<hex> connect banner (own TCP client handle) */
     uint8_t nat_traversal;              /* Radio must learn a NAT-translated UDP address */
     /* Values tracked from radio status, indexed by SMARTSDR_P_*. */
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
