@@ -1030,20 +1030,13 @@ int dummy_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
         return -RIG_EINVAL;
     }
 
-    int ret = stream_drain_ring(stream, timeout_ms, NULL);
-
-    if (ret != RIG_OK || !stream_type_is_tx(stream->type))
-    {
-        return ret;
-    }
-
     struct dummy_stream_state *ds =
         (struct dummy_stream_state *)stream->backend_priv;
 
-    if (!ds || !ds->thread_started || stream->is_codec
+    if (!stream_type_is_tx(stream->type) || !ds || !ds->thread_started || stream->is_codec
             || rig_stream_format_sample_size(stream->backend_config.format) <= 0)
     {
-        return RIG_OK;
+        return stream_drain_ring(stream, timeout_ms, NULL);
     }
 
     struct timespec start;
@@ -1052,8 +1045,8 @@ int dummy_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
     for (;;)
     {
         pthread_mutex_lock(&stream->ringbuf.lock);
-        ret = stream->ringbuf.closing ? -RIG_ENAVAIL
-              : stream->ringbuf.failed ? -RIG_EIO : RIG_OK;
+        int ret = stream->ringbuf.closing ? -RIG_ENAVAIL
+                  : stream->ringbuf.failed ? -RIG_EIO : RIG_OK;
         int done = (ret == RIG_OK
                     && stream->ringbuf.count == 0
                     && stream->tx_target_count == 0

@@ -3740,6 +3740,35 @@ void test_codec_tx_drain_does_not_hang_with_eob(void)
 }
 
 
+/* The ring and a subsequent timed target share the caller's drain budget. */
+static void test_tx_drain_deadline_includes_ring_wait(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *stream = open_dummy_tx(rig);
+    int16_t sample = 0;
+    size_t written = 0;
+    struct rig_stream_write_info gate = {0};
+    gate.time_valid = 1;
+    stream_time_now(&gate.seconds, &gate.picoseconds);
+    gate.picoseconds += 300000000000ULL;
+    stream_time_normalize(&gate.seconds, &gate.picoseconds);
+    TEST_ASSERT(rig_stream_write(rig, stream, &sample, sizeof(sample), &written,
+                                 0, &gate) == RIG_OK);
+    TEST_ASSERT(written == sizeof(sample));
+
+    gate.picoseconds += 350000000000ULL;
+    stream_time_normalize(&gate.seconds, &gate.picoseconds);
+    TEST_ASSERT(rig_stream_write(rig, stream, &sample, 0, &written,
+                                 0, &gate) == RIG_OK);
+
+    TEST_CHECK(rig_stream_drain(rig, stream, 500) == -RIG_ETIMEOUT);
+    TEST_CHECK(rig_stream_drain(rig, stream, 2000) == RIG_OK);
+    rig_stream_close(rig, stream);
+    close_dummy(rig);
+}
+
+
 struct zero_eob_ptt_watch
 {
     pthread_mutex_t lock;
@@ -3894,6 +3923,7 @@ TEST_LIST =
     { "codec_rx_frame_sequence",      test_codec_rx_frame_sequence },
     { "codec_loopback_roundtrip",     test_codec_loopback_roundtrip },
     { "codec_tx_drain_does_not_hang_with_eob", test_codec_tx_drain_does_not_hang_with_eob },
+    { "tx_drain_deadline_includes_ring_wait", test_tx_drain_deadline_includes_ring_wait },
 #ifdef HAVE_SAMPLERATE
     { "resample_quality_open",        test_resample_quality_open },
     { "audio_rx_tone_resampled",      test_audio_rx_tone_resampled },
