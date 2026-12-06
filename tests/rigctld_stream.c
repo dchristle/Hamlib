@@ -1424,11 +1424,20 @@ int rigctld_stream_write_payload(struct rigctld_stream *stream,
 
     /* A discarded datagram may still carry the only burst boundary. Accept
      * that boundary explicitly, without pretending its samples were queued. */
-    if (discarded && written == 0
-            && info && (info->time_valid || info->flags))
+    if (discarded && info && (info->time_valid || info->flags)
+            && (written == 0 || (ret == RIG_OK && (info->flags & RIG_STREAM_TIME_FLAG_EOB))))
     {
         struct rig_stream_write_info marker_info = *info;
         marker_info.codec_frame_samples = 0;
+
+        if (written > 0)
+        {
+            /* The prefix already carries the start time and SOB. The suffix
+             * is discarded, so end the burst at the accepted prefix. */
+            marker_info.time_valid = 0;
+            marker_info.flags = RIG_STREAM_TIME_FLAG_EOB;
+        }
+
         size_t marker_written = 0;
         int marker_ret = rig_stream_write(stream->rig, backend, data, 0,
                                           &marker_written, 0, &marker_info);

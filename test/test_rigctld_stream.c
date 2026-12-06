@@ -3027,7 +3027,7 @@ void test_tx_payload_reports_discarded_suffix(void)
 
     info.seconds = 1;
 
-    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    info.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
 
     TEST_CHECK(rigctld_stream_write_payload(&stream, input, sizeof(input), &info)
                == RIG_OK);
@@ -3038,6 +3038,11 @@ void test_tx_payload_reports_discarded_suffix(void)
 
     TEST_CHECK(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 1);
     TEST_CHECK(target.sample_index == 0);
+    TEST_CHECK(target.flags == (RIG_STREAM_TIME_FLAG_TX_TIMED | RIG_STREAM_TIME_FLAG_SOB));
+    TEST_CHECK(target.seconds == info.seconds);
+    TEST_ASSERT(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.sample_index == 16);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
     TEST_CHECK(backend->tx_target_count == 0);
     struct rig_stream_write_status ev, received;
     TEST_ASSERT(rig_stream_wait_write_status(rig, backend, &ev, 0) == RIG_OK);
@@ -3049,6 +3054,7 @@ void test_tx_payload_reports_discarded_suffix(void)
                == RIG_STREAM_WRITE_EVENT_OVERRUN);
     TEST_CHECK(received.sample_index == 16);
     TEST_CHECK(received.dropped_samples == 16);
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
     TEST_CHECK(rigctld_stream_write_payload(&stream, input, sizeof(float), &info)
                == -RIG_ETIMEOUT);
     TEST_CHECK(stream.timestamp == 33);
@@ -3067,10 +3073,11 @@ void test_tx_payload_reports_discarded_suffix(void)
     TEST_CHECK(stream_ringbuf_read(&backend->ringbuf, output, sizeof(output), 0)
                == sizeof(output));
     TEST_CHECK(memcmp(input, output, sizeof(output)) == 0);
-    TEST_CHECK(rigctld_stream_write_payload(&stream, input, sizeof(float), NULL)
+    TEST_CHECK(rigctld_stream_write_payload(&stream, input, sizeof(output), NULL)
                == RIG_OK);
+    TEST_CHECK(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 0);
     TEST_CHECK(rig_stream_wait_write_status(rig, backend, &ev, 0) == -RIG_ETIMEOUT);
-    TEST_CHECK(stream.timestamp == 34);
+    TEST_CHECK(stream.timestamp == 49);
     rig_stream_close(rig, backend);
 #ifdef HAVE_SAMPLERATE
     cfg->sample_rate = 12000;
