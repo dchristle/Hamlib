@@ -265,6 +265,7 @@ int smartsdr_init(RIG *rig)
 
     pthread_mutex_init(&priv->tcp_mutex, NULL);
     pthread_mutex_init(&priv->stream_lock, NULL);
+    pthread_mutex_init(&priv->stream_session_mutex, NULL);
     pthread_mutex_init(&priv->state_lock, NULL);
     pthread_mutex_init(&priv->reply_lock, NULL);
     pthread_cond_init(&priv->reply_cond, NULL);
@@ -303,6 +304,7 @@ int smartsdr_init(RIG *rig)
                   rs->model_name);
         pthread_mutex_destroy(&priv->tcp_mutex);
         pthread_mutex_destroy(&priv->stream_lock);
+        pthread_mutex_destroy(&priv->stream_session_mutex);
         pthread_mutex_destroy(&priv->state_lock);
         pthread_mutex_destroy(&priv->reply_lock);
         pthread_cond_destroy(&priv->reply_cond);
@@ -473,6 +475,7 @@ int smartsdr_cleanup(RIG *rig)
     {
         pthread_mutex_destroy(&priv->tcp_mutex);
         pthread_mutex_destroy(&priv->stream_lock);
+        pthread_mutex_destroy(&priv->stream_session_mutex);
         pthread_mutex_destroy(&priv->state_lock);
         pthread_mutex_destroy(&priv->reply_lock);
         pthread_cond_destroy(&priv->reply_cond);

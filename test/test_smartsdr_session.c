@@ -1383,6 +1383,11 @@ void test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup(void)
     rig_stream_t *tx = NULL;
     uint64_t gen_before;
     int waited;
+    struct timespec now;
+    struct rig_stream_write_info target = {0};
+    struct rig_stream_stats stats;
+    float samples[2] = {0};
+    size_t written;
 
     TEST_ASSERT(cfg != NULL);
     smartsdr_mock_start(&m);
@@ -1404,7 +1409,20 @@ void test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup(void)
     TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
     rig_stream_config_free(cfg);
 
+    clock_gettime(CLOCK_REALTIME, &now);
+    target.time_valid = 1;
+    target.seconds = now.tv_sec + 5;
+    target.picoseconds = (uint64_t)now.tv_nsec * 1000;
+    target.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+                                 500, &target) == RIG_OK);
+    TEST_ASSERT(written == sizeof(samples));
+    TEST_ASSERT(smartsdr_mock_wait_for(&m, "dax audio set", 1, 3000) == 1);
+    TEST_ASSERT(!smartsdr_mock_saw(&m, "xmit 1"));
+
     smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_LINK_TIMEOUT);
 
     for (waited = 0; waited < 15000 && rs->comm_status != RIG_COMM_STATUS_OK;
             waited += 100)
@@ -1416,10 +1434,20 @@ void test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup(void)
     TEST_ASSERT(!priv->session_lost);
     TEST_CHECK(priv->session_gen > gen_before);
 
-    smartsdr_mock_forget(&m);
+    /* Leave the stale handle open through the scheduled start. Closing it
+     * earlier would cancel the burst even if session loss never did. */
+    clock_gettime(CLOCK_REALTIME, &now);
+    int remaining_ms = (int)((target.seconds - now.tv_sec) * 1000
+                           + (int64_t)(target.picoseconds / 1000000000)
+                           - now.tv_nsec / 1000000);
+    if (remaining_ms > 0)
+    {
+        smartsdr_mock_wait_for(&m, "xmit 1", 1, remaining_ms + 100);
+    }
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 1"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
-    TEST_CHECK(!smartsdr_mock_saw(&m, "stream remove 0x840000AA"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "stream remove 0x840000aa"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
 
     rig_close(rig);
