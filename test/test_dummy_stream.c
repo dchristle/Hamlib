@@ -3861,6 +3861,16 @@ void test_zero_length_eob_wakes_tx_promptly(void)
 
     TEST_CHECK(ptt == RIG_PTT_OFF);
 
+    TEST_ASSERT(rig_stream_write(rig, stream, buf, sizeof(buf), &written,
+                                 100, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(buf));
+    struct rig_stream_write_status event;
+    TEST_ASSERT(rig_stream_wait_write_status(rig, stream, &event, 2000) == RIG_OK);
+    TEST_CHECK(event.event == RIG_STREAM_WRITE_EVENT_UNDERRUN);
+    struct rig_stream_stats stats;
+    TEST_ASSERT(rig_stream_get_stats(rig, stream, &stats) == RIG_OK);
+    TEST_CHECK_(stats.underruns > 0, "target wake reported a TX underrun before a timeout");
+
     rig_stream_close(rig, stream);
     close_dummy(rig);
 }

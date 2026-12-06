@@ -386,5 +386,8 @@ void stream_record_write_status(struct rig_stream *stream,
  * zero-length EOB). Returns readable bytes, or 0 on target wake, stop, or
  * timeout (booking underrun only on genuine empty-ring timeout). */
 size_t stream_tx_wait_available(struct rig_stream *stream, int timeout_ms);
+/* Also report whether this wait recorded an underrun. */
+size_t stream_tx_wait_available_status(struct rig_stream *stream, int timeout_ms,
+                                       int *underrun);
 
 #endif /* HAMLIB_STREAM_H */

@@ -2473,6 +2473,14 @@ static void stream_bind_eob_target(rig_stream_t *stream)
 
 size_t stream_tx_wait_available(struct rig_stream *stream, int timeout_ms)
 {
+    return stream_tx_wait_available_status(stream, timeout_ms, NULL);
+}
+
+size_t stream_tx_wait_available_status(struct rig_stream *stream, int timeout_ms,
+                                       int *underrun)
+{
+    if (underrun) { *underrun = 0; }
+
     if (!stream)
     {
         return 0;
@@ -2545,6 +2553,7 @@ size_t stream_tx_wait_available(struct rig_stream *stream, int timeout_ms)
                     && rb->write_total > 0)
             {
                 rb->underrun_count++;
+                if (underrun) { *underrun = 1; }
             }
 
             pthread_mutex_unlock(&rb->lock);

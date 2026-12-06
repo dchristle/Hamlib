@@ -817,7 +817,8 @@ static void *dummy_stream_tx_scheduler(void *arg)
          * so audio that can be seen has all its targets queued. Reading
          * straight from a wait would play the start of a burst that arrived
          * during it before its SOB keyed. */
-        size_t avail = stream_tx_wait_available(stream, 100);
+        int underrun;
+        size_t avail = stream_tx_wait_available_status(stream, 100, &underrun);
         size_t send_samples = dummy_tx_service_targets(ds, stream,
             frame_samples, frame_size, &next, &have_next);
 
@@ -871,7 +872,7 @@ static void *dummy_stream_tx_scheduler(void *arg)
                 nanosleep(&pace, NULL);
             }
         }
-        else
+        else if (underrun)
         {
             clock_running = 0;
 
