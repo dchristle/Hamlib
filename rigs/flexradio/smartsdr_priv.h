@@ -171,17 +171,16 @@ struct smartsdr_prop_value
 };
 
 
-/* Enough of every slice to find the transmit slice and report split. Slices
- * belong to the radio, not to a client, so any of them may be the one
- * transmitting. */
+/* Each multiFLEX station can select its own transmit slice. */
 #define SMARTSDR_MAX_SLICES 8
 
 struct smartsdr_slice_info
 {
     uint8_t in_use;
-    uint8_t tx;             /* exactly one slice has this set */
-    uint8_t active;         /* radio's selected slice; also exclusive */
+    uint8_t active;
     uint8_t mode_seen;
+    uint32_t client_handle; /* station owning this slice, zero until reported */
+    uint64_t tx_order;      /* sequence of last TX selection, zero when deselected */
     double  freq_hz;
     rmode_t mode;
     int     filter_lo;
@@ -210,6 +209,7 @@ struct smartsdr_priv_data
     /* Values tracked from radio status, indexed by SMARTSDR_P_*. */
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
     struct smartsdr_slice_info slices[SMARTSDR_MAX_SLICES];
+    uint64_t tx_order;                  /* orders TX reports across partial slice status */
     int split_created_slice;            /* slice we created for split, else -1 */
     int split_tx_slice;                 /* TX slice selected for split, else -1 */
     int opened_slice;                   /* slice we created at open, else -1 */

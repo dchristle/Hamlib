@@ -383,6 +383,15 @@ int smartsdr_control_start(RIG *rig)
         return RIG_OK;
     }
 
+    smartsdr_state_lock(priv);
+    memset(priv->slices, 0, sizeof(priv->slices));
+    priv->split_created_slice = -1;
+    priv->split_tx_slice = -1;
+    priv->opened_slice = -1;
+    priv->client_handle = 0;
+    priv->props[SMARTSDR_P_TX].seen = 0;
+    smartsdr_state_unlock(priv);
+
     /* Whatever was half-read belonged to a connection that is gone. */
     priv->tcp_asm_len = 0;
     priv->tcp_asm_buf[0] = 0;
@@ -1381,6 +1390,13 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     snprintf(slice_tag, sizeof(slice_tag), "|slice %d ", priv->slicenum);
 
     if (strstr(s, slice_tag) == NULL)
+    {
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
+
+    if (!priv->slices[priv->slicenum].in_use
+            && smartsdr_status_find(s, "in_use"))
     {
         smartsdr_state_unlock(priv);
         return RIG_OK;

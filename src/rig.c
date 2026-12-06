@@ -6110,7 +6110,11 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
     // Check if RX VFO is the currently active VFO and we don't need to change the VFO
     if (rx_vfo == RIG_VFO_CURR || rx_vfo == routing.current_vfo)
     {
-        if (routing.split == split && routing.split_vfo == tx_vfo)
+        /* SmartSDR has to confirm or acquire a slice, even when a prior
+         * status read reported the requested routing. */
+        if (routing.split == split && routing.split_vfo == tx_vfo
+                && !(caps->rig_model >= RIG_MODEL_SMARTSDR_A
+                     && caps->rig_model <= RIG_MODEL_SMARTSDR))
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split already on, ignoring\n", __func__,
                       __LINE__);
