@@ -57,6 +57,8 @@
 #include "smartsdr_stream.h"
 
 static int smartsdr_parse_S(RIG *rig, char *s);
+static void smartsdr_report_session_loss(RIG *rig, unsigned reason,
+                                       const uint64_t *expected_generation);
 
 /* Reconnect backoff: doubles after each failed attempt, then holds at the cap. */
 #define SMARTSDR_RECONNECT_MIN_MS  1000
@@ -496,6 +498,7 @@ int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct smartsdr_reply_waiter waiter;
+    uint64_t generation;
     char cmd[4096];
     int retval;
 
@@ -518,6 +521,10 @@ int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
     /* Writers take turns with each other; the reader is a thread of its own
      * and never waits for this. */
     pthread_mutex_lock(&priv->tcp_mutex);
+
+    smartsdr_state_lock(priv);
+    generation = priv->session_gen;
+    smartsdr_state_unlock(priv);
 
     if (priv->seqnum > 999999) { priv->seqnum = 0; }
 
@@ -546,7 +553,7 @@ int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
         /* A failed write is unambiguous: the link is gone. Reporting it
          * here means the caller's own command notices, rather than
          * waiting for the silence to be noticed. */
-        smartsdr_session_lost(rig, RIG_COMM_REASON_SOCKET_ERROR);
+        smartsdr_report_session_loss(rig, RIG_COMM_REASON_SOCKET_ERROR, &generation);
         return retval;
     }
 
@@ -957,7 +964,8 @@ static void *smartsdr_wan_register_loop(void *arg)
 
 /* Record that the radio is gone. Recorded once: later failures do not
  * overwrite the first reason, which is the one that explains what happened. */
-void smartsdr_session_lost(RIG *rig, unsigned reason)
+static void smartsdr_report_session_loss(RIG *rig, unsigned reason,
+                                       const uint64_t *expected_generation)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
 
@@ -965,7 +973,8 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
 
     smartsdr_state_lock(priv);
 
-    if (priv->session_lost)
+    if (priv->session_lost || (expected_generation
+            && *expected_generation != priv->session_gen))
     {
         smartsdr_state_unlock(priv);
         return;
@@ -974,18 +983,24 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
     priv->session_lost_reason = reason;
     priv->session_lost = 1;
     generation = priv->session_gen;
-    smartsdr_state_unlock(priv);
 
     /* Reason before status: an application polls the status and then reads
      * the reason, so writing them the other way round lets it pair a fresh
      * status with the previous reason. */
     STATE(rig)->comm_reason = (rig_comm_reason_t)reason;
     STATE(rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    smartsdr_state_unlock(priv);
 
     smartsdr_fail_open_streams(priv, generation, reason);
 
     rig_debug(RIG_DEBUG_ERR, "%s: lost the radio: %s\n", __func__,
               rig_strcommreason((rig_comm_reason_t)reason));
+}
+
+
+void smartsdr_session_lost(RIG *rig, unsigned reason)
+{
+    smartsdr_report_session_loss(rig, reason, NULL);
 }
 
 
@@ -1439,6 +1454,7 @@ static int smartsdr_reestablish(RIG *rig)
      * session_gen before swapping the socket so any concurrent close from the
      * old session cannot issue teardown commands on the new one. */
     pthread_mutex_lock(&priv->stream_session_mutex);
+    pthread_mutex_lock(&priv->tcp_mutex);
     smartsdr_state_lock(priv);
     priv->session_gen++;
     priv->tx_dax_enabled = 0;
@@ -1446,7 +1462,6 @@ static int smartsdr_reestablish(RIG *rig)
     priv->client_handle = 0;
     smartsdr_state_unlock(priv);
 
-    pthread_mutex_lock(&priv->tcp_mutex);
     network_close(rp);
     retval = port_open(rp);
     pthread_mutex_unlock(&priv->tcp_mutex);
@@ -1548,9 +1563,9 @@ static void *smartsdr_reconnect_loop(void *arg)
             smartsdr_state_lock(priv);
             priv->session_lost_reason = RIG_COMM_REASON_NONE;
             priv->session_lost = 0;
-            smartsdr_state_unlock(priv);
             STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
             STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
+            smartsdr_state_unlock(priv);
         }
         else
         {
