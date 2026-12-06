@@ -718,7 +718,7 @@ void test_props_survive_status_churn(void)
 
     TEST_CHECK(priv->props[SMARTSDR_P_AUDIO_LEVEL].seen);
     TEST_CHECK(priv->props[SMARTSDR_P_AUDIO_LEVEL].ival == 50);
-    TEST_CHECK(priv->props[SMARTSDR_P_TXANT].seen);
+    TEST_CHECK(priv->slices[0].txant.seen);
 
     /* Many short updates, none of which mention those properties. */
     for (i = 0; i < 40; i++)
@@ -732,14 +732,14 @@ void test_props_survive_status_churn(void)
     TEST_CHECK(priv->props[SMARTSDR_P_AUDIO_LEVEL].ival == 50);
     TEST_MSG("audio_level changed to %d", priv->props[SMARTSDR_P_AUDIO_LEVEL].ival);
 
-    TEST_CHECK(priv->props[SMARTSDR_P_TXANT].seen);
+    TEST_CHECK(priv->slices[0].txant.seen);
     TEST_MSG("txant was lost after status churn");
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_TXANT].sval, "ANT1") == 0);
-    TEST_MSG("txant became '%s'", priv->props[SMARTSDR_P_TXANT].sval);
+    TEST_CHECK(strcmp(priv->slices[0].txant.sval, "ANT1") == 0);
+    TEST_MSG("txant became '%s'", priv->slices[0].txant.sval);
 
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_TX_ANT_LIST].sval,
+    TEST_CHECK(strcmp(priv->slices[0].tx_ant_list.sval,
                       "ANT1,ANT2,XVTA") == 0);
-    TEST_MSG("tx_ant_list became '%s'", priv->props[SMARTSDR_P_TX_ANT_LIST].sval);
+    TEST_MSG("tx_ant_list became '%s'", priv->slices[0].tx_ant_list.sval);
 
     /* A short line that does carry a tracked property still updates it. */
     smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE,

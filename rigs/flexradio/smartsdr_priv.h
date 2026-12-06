@@ -152,6 +152,8 @@ struct smartsdr_reply_waiter
 {
     struct smartsdr_reply_waiter *next;
     int      seq;               /* the C<seq> this caller wrote */
+    void (*on_success)(void *);
+    void *on_success_arg;
     int      answered;          /* the reply has been delivered */
     unsigned status;            /* the R-line's status word */
     char    *resp_buf;          /* caller's buffer for the whole R-line */
@@ -173,9 +175,12 @@ struct smartsdr_prop_value
 
 /* Each multiFLEX station can select its own transmit slice. */
 #define SMARTSDR_MAX_SLICES 8
+#define SMARTSDR_TX_ANTS (RIG_ANT_1|RIG_ANT_2|RIG_ANT_4|RIG_ANT_6)
 
 struct smartsdr_slice_info
 {
+    struct smartsdr_prop_value rxant, txant, tx_ant_list;
+    uint64_t incarnation;       /* changes when a slice number is released or reassigned */
     uint8_t in_use;
     uint8_t active;
     uint8_t mode_seen;

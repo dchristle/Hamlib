@@ -92,7 +92,6 @@ static int smartsdr_cleanup(RIG *rig);
 
 #define SMARTSDR_RX_ANTS \
     (RIG_ANT_1|RIG_ANT_2|RIG_ANT_3|RIG_ANT_4|RIG_ANT_5|RIG_ANT_6)
-#define SMARTSDR_TX_ANTS (RIG_ANT_1|RIG_ANT_2|RIG_ANT_4|RIG_ANT_6)
 
 
 /* Shared by every SmartSDR model (smartsdr_caps.h points .stream_caps here). */

@@ -500,50 +500,122 @@ static ant_t ant_from_name(const char *name)
 }
 
 
+/* CURR/Main is the bound receiver. Only the explicit TX selector writes
+ * txant. A Sub/B receiver must already exist. Caller holds state_lock. */
+static int antenna_slice(const struct smartsdr_priv_data *priv, vfo_t vfo)
+{
+    if (vfo == RIG_VFO_TX)
+    {
+        return smartsdr_ptt_slice(priv);
+    }
+
+    switch (smartsdr_vfo_is_sub(vfo))
+    {
+    case 0:
+        return priv->slicenum;
+    case 1:
+    {
+        int sub = smartsdr_effective_tx_slice(priv);
+        return sub >= 0 && sub != priv->slicenum ? sub : -RIG_ENAVAIL;
+    }
+    default:
+        return -RIG_EINVAL;
+    }
+}
+
+
+struct antenna_assignment
+{
+    struct smartsdr_priv_data *priv;
+    struct smartsdr_slice_info *slice;
+    uint64_t incarnation;
+    struct smartsdr_prop_value *port;
+    const char *name;
+    int applied;
+};
+
+static void accept_antenna(void *arg)
+{
+    struct antenna_assignment *set = arg;
+
+    smartsdr_state_lock(set->priv);
+    if (set->slice->incarnation == set->incarnation && !set->priv->session_lost)
+    {
+        snprintf(set->port->sval, sizeof(set->port->sval), "%s", set->name);
+        set->port->stamp_ms = smartsdr_now_ms();
+        set->port->seen = 1;
+        set->applied = 1;
+    }
+    smartsdr_state_unlock(set->priv);
+}
+
+
 int smartsdr_set_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t option)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    const char *name = NULL;
-    int tx_capable;
-    int i, retval;
+    struct antenna_assignment set = {0};
+    int tx = vfo == RIG_VFO_TX;
+    char cmd[64];
+    int i, slice, retval;
 
     ENTERFUNC;
 
     for (i = 0; i < SMARTSDR_ANT_COUNT; i++)
     {
-        if (ant == RIG_ANT_N(i))
-        {
-            name = smartsdr_ant_names[i];
-            break;
-        }
+        if (ant == RIG_ANT_N(i)) { break; }
     }
-
-    if (name == NULL)
+    if (i == SMARTSDR_ANT_COUNT || (tx && !(ant & SMARTSDR_TX_ANTS)))
     {
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    retval = smartsdr_prop_set(rig, SMARTSDR_P_RXANT, name);
-
-    if (retval != RIG_OK)
-    {
-        RETURNFUNC(retval);
-    }
-
-    /* Only move the transmit antenna if the radio lists this port as
-     * transmit-capable, so a receive-only port cannot land on txant. */
+    pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_state_lock(priv);
-    tx_capable = smartsdr_prop_valid(priv, SMARTSDR_P_TX_ANT_LIST)
-                 && ant_list_contains(priv->props[SMARTSDR_P_TX_ANT_LIST].sval,
-                                      name);
+    slice = antenna_slice(priv, vfo);
+    if (priv->session_lost)
+    {
+        retval = -RIG_EIO;
+    }
+    else if (slice < 0)
+    {
+        retval = slice;
+    }
+    else if (!priv->slices[slice].in_use ||
+             (tx && !smartsdr_value_valid(priv, &priv->slices[slice].tx_ant_list)))
+    {
+        retval = -RIG_ENAVAIL;
+    }
+    else if (tx && !ant_list_contains(priv->slices[slice].tx_ant_list.sval,
+                                      smartsdr_ant_names[i]))
+    {
+        retval = -RIG_EINVAL;
+    }
+    else
+    {
+        set.priv = priv;
+        set.slice = &priv->slices[slice];
+        set.incarnation = set.slice->incarnation;
+        set.port = tx ? &set.slice->txant : &set.slice->rxant;
+        set.name = smartsdr_ant_names[i];
+        retval = smartsdr_prop_build_set_cmd(tx ? SMARTSDR_P_TXANT : SMARTSDR_P_RXANT,
+                                             slice, set.name, cmd, sizeof(cmd));
+    }
     smartsdr_state_unlock(priv);
 
-    if (tx_capable)
+    if (retval == RIG_OK)
     {
-        retval = smartsdr_prop_set(rig, SMARTSDR_P_TXANT, name);
+        retval = smartsdr_transaction_on_success(rig, cmd, accept_antenna, &set);
+        if (retval == RIG_OK && !set.applied) { retval = -RIG_ENAVAIL; }
     }
-
+    pthread_mutex_unlock(&priv->stream_session_mutex);
     RETURNFUNC(retval);
+}
+
+
+static ant_t reported_antenna(const struct smartsdr_priv_data *priv,
+                              const struct smartsdr_prop_value *port)
+{
+    return smartsdr_value_valid(priv, port) ? ant_from_name(port->sval) : RIG_ANT_NONE;
 }
 
 
@@ -551,32 +623,36 @@ int smartsdr_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
                      ant_t *ant_curr, ant_t *ant_tx, ant_t *ant_rx)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    int retval = RIG_OK;
 
     ENTERFUNC;
-
-    *ant_curr = RIG_ANT_NONE;
-    *ant_tx = RIG_ANT_NONE;
-    *ant_rx = RIG_ANT_NONE;
+    *ant_curr = *ant_rx = *ant_tx = RIG_ANT_NONE;
 
     smartsdr_state_lock(priv);
-
-    if (smartsdr_prop_valid(priv, SMARTSDR_P_RXANT))
+    int slice = antenna_slice(priv, vfo);
+    if (priv->session_lost)
     {
-        *ant_rx = ant_from_name(priv->props[SMARTSDR_P_RXANT].sval);
-        *ant_curr = *ant_rx;
+        retval = -RIG_EIO;
     }
-
-    if (smartsdr_prop_valid(priv, SMARTSDR_P_TXANT))
+    else if (slice < 0)
     {
-        *ant_tx = ant_from_name(priv->props[SMARTSDR_P_TXANT].sval);
+        retval = slice;
     }
-
+    else
+    {
+        int tx = smartsdr_ptt_slice(priv);
+        int rx = vfo == RIG_VFO_TX ? priv->slicenum : slice;
+        if (priv->slices[rx].in_use)
+        {
+            *ant_rx = reported_antenna(priv, &priv->slices[rx].rxant);
+        }
+        if (priv->slices[tx].in_use)
+        {
+            *ant_tx = reported_antenna(priv, &priv->slices[tx].txant);
+        }
+        *ant_curr = vfo == RIG_VFO_TX ? *ant_tx : *ant_rx;
+        if (*ant_curr == RIG_ANT_NONE) { retval = -RIG_ENAVAIL; }
+    }
     smartsdr_state_unlock(priv);
-
-    if (*ant_curr == RIG_ANT_NONE)
-    {
-        RETURNFUNC(-RIG_ENAVAIL);
-    }
-
-    RETURNFUNC(RIG_OK);
+    RETURNFUNC(retval);
 }

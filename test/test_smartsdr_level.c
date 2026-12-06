@@ -630,45 +630,126 @@ void test_tuner_is_not_advertised(void)
 }
 
 
-/* RX_B is receive-only (RIG_ANT_5), XVTB is RX+TX (RIG_ANT_6), XVTA remains
- * RIG_ANT_4, and unknown antenna bits fail with -RIG_EINVAL. */
-void test_ant_ports_rx_b_and_xvtb(void)
+static void check_antennas(RIG *rig, vfo_t vfo, ant_t current,
+                           ant_t transmit, ant_t receive)
+{
+    ant_t curr, tx, rx;
+    value_t opt = {0};
+
+    TEST_ASSERT(rig_get_ant(rig, vfo, RIG_ANT_CURR, &opt,
+                            &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(curr == current && tx == transmit && rx == receive);
+    TEST_MSG("current/TX/RX: got %d/%d/%d, expected %d/%d/%d",
+             curr, tx, rx, current, transmit, receive);
+}
+
+
+void test_antennas_keep_rx_and_tx_independent(void)
 {
     struct smartsdr_mock m;
     RIG *rig;
-    value_t opt;
-    ant_t curr = RIG_ANT_NONE, tx = RIG_ANT_NONE, rx = RIG_ANT_NONE;
+    value_t opt = {0};
 
-    memset(&opt, 0, sizeof(opt));
     smartsdr_mock_start(&m);
     TEST_ASSERT(m.started);
-
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.125 mode=USB "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=0 rxant=ANT1 txant=ANT1 "
+           "ant_list=ANT1,RX_B,XVTA tx_ant_list=ANT1,XVTA,XVTB");
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 tx=1 client_handle=0xDEADBEEF "
+                              "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1");
     rig = open_on_mock(&m);
 
     smartsdr_mock_forget(&m);
     TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_4, opt) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=XVTA"));
-    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 txant=XVTA"));
-
-    smartsdr_mock_forget(&m);
-    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_5, opt) == RIG_OK);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_MAIN, RIG_ANT_5, opt) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=RX_B"));
-    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 txant=RX_B"));
-    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
-                           &curr, &tx, &rx) == RIG_OK);
-    TEST_CHECK(rx == RIG_ANT_5 && curr == RIG_ANT_5);
-    TEST_CHECK(tx == RIG_ANT_4);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "txant="));
+    check_antennas(rig, RIG_VFO_CURR, RIG_ANT_5, RIG_ANT_1, RIG_ANT_5);
 
     smartsdr_mock_forget(&m);
-    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_6, opt) == RIG_OK);
-    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 rxant=XVTB"));
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_6, opt) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 txant=XVTB"));
-    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
-                           &curr, &tx, &rx) == RIG_OK);
-    TEST_CHECK(rx == RIG_ANT_6 && tx == RIG_ANT_6 && curr == RIG_ANT_6);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "rxant="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "active="));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_6, RIG_ANT_6, RIG_ANT_5);
 
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_3, opt) < 0);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_5, opt) < 0);
     TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_7, opt) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_SUB, RIG_ANT_2, opt) < 0);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    check_antennas(rig, RIG_VFO_CURR, RIG_ANT_5, RIG_ANT_6, RIG_ANT_5);
+    close_on_mock(rig, &m);
+}
 
+
+void test_split_antenna_uses_target_slice_ports(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    value_t opt = {0};
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.125 mode=USB "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=0 rxant=RX_A txant=ANT1 "
+           "ant_list=ANT1,RX_A tx_ant_list=ANT1");
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 tx=1 client_handle=0x"
+                              SMARTSDR_MOCK_HANDLE " rxant=ANT2 txant=ANT2 "
+                              "ant_list=ANT2,RX_B,XVTB tx_ant_list=ANT10,ANT2,XVTB\r");
+    smartsdr_mock_push_status(&m, "slice 2 in_use=1 tx=1 client_handle=0xDEADBEEF "
+                              "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,XVTA");
+    smartsdr_mock_push_status(&m, "slice 3 in_use=1 tx=0 client_handle=0x"
+                              SMARTSDR_MOCK_HANDLE " rxant=ANT1 txant=ANT2");
+    rig = open_on_mock(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_6, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 txant=XVTB"));
+    TEST_CHECK(smartsdr_mock_count(&m, "txant=") == 1);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "rxant="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "active="));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_6, RIG_ANT_6, RIG_ANT_3);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_1, opt) < 0);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    smartsdr_mock_fail(&m, "slice set 1 txant=ANT2", "5000000D");
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_2, opt) < 0);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 txant=ANT2"));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_6, RIG_ANT_6, RIG_ANT_3);
+    smartsdr_mock_fail(&m, "slice set 1 txant=ANT2", "0oops");
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_2, opt) < 0);
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_6, RIG_ANT_6, RIG_ANT_3);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_SUB, RIG_ANT_5, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 rxant=RX_B"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "txant="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "active="));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_6, RIG_ANT_6, RIG_ANT_3);
+
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "C") == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_4, opt) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 txant=XVTA"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "rxant="));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_4, RIG_ANT_4, RIG_ANT_3);
+
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "D") == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_TX, RIG_ANT_1, opt) < 0);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    check_antennas(rig, RIG_VFO_TX, RIG_ANT_2, RIG_ANT_2, RIG_ANT_3);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "") == RIG_OK);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                  RIG_VFO_MAIN) == RIG_OK);
+    check_antennas(rig, RIG_VFO_CURR, RIG_ANT_3, RIG_ANT_1, RIG_ANT_3);
     close_on_mock(rig, &m);
 }
 
@@ -703,6 +784,7 @@ TEST_LIST =
     { "ptt_off_never_moves_the_transmitter",    test_ptt_off_never_moves_the_transmitter },
     { "every_advertised_level_has_a_range",     test_every_advertised_level_has_a_range },
     { "tuner_is_not_advertised",                test_tuner_is_not_advertised },
-    { "ant_ports_rx_b_and_xvtb",                test_ant_ports_rx_b_and_xvtb },
+    { "antennas_keep_rx_and_tx_independent",    test_antennas_keep_rx_and_tx_independent },
+    { "split_antenna_uses_target_slice_ports",  test_split_antenna_uses_target_slice_ports },
     { NULL, NULL }
 };

@@ -238,11 +238,11 @@ void test_absorb_slice_status_line(void)
     TEST_MSG("agc_mode=\"%s\" expected fast",
              priv->props[SMARTSDR_P_AGC_MODE].sval);
 
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_RXANT].sval, "ANT2") == 0);
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_TXANT].sval, "ANT1") == 0);
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_TX_ANT_LIST].sval,
+    TEST_CHECK(strcmp(priv->slices[0].rxant.sval, "ANT2") == 0);
+    TEST_CHECK(strcmp(priv->slices[0].txant.sval, "ANT1") == 0);
+    TEST_CHECK(strcmp(priv->slices[0].tx_ant_list.sval,
                       "ANT1,ANT2,XVTA") == 0);
-    TEST_MSG("tx_ant_list=\"%s\"", priv->props[SMARTSDR_P_TX_ANT_LIST].sval);
+    TEST_MSG("tx_ant_list=\"%s\"", priv->slices[0].tx_ant_list.sval);
 
     rig_cleanup(rig);
 }
@@ -297,7 +297,7 @@ void test_absorb_ignores_the_wrong_object(void)
     TEST_CHECK(!priv->props[SMARTSDR_P_AUDIO_LEVEL].seen);
     TEST_MSG("a slice property was taken from a transmit line");
     TEST_CHECK(!priv->props[SMARTSDR_P_MODE].seen);
-    TEST_CHECK(!priv->props[SMARTSDR_P_RXANT].seen);
+    TEST_CHECK(!priv->slices[0].rxant.seen);
 
     smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE, TRANSMIT_LINE);
 
@@ -344,8 +344,8 @@ void test_absorb_string_stops_at_the_next_key(void)
 
     TEST_CHECK(strcmp(priv->props[SMARTSDR_P_MODE].sval, "USB") == 0);
     TEST_MSG("mode=\"%s\", expected USB", priv->props[SMARTSDR_P_MODE].sval);
-    TEST_CHECK(strcmp(priv->props[SMARTSDR_P_RXANT].sval, "ANT1") == 0);
-    TEST_MSG("rxant=\"%s\", expected ANT1", priv->props[SMARTSDR_P_RXANT].sval);
+    TEST_CHECK(strcmp(priv->slices[0].rxant.sval, "ANT1") == 0);
+    TEST_MSG("rxant=\"%s\", expected ANT1", priv->slices[0].rxant.sval);
 
     rig_cleanup(rig);
 }
@@ -357,20 +357,21 @@ void test_absorb_truncates_an_overlong_string(void)
     struct smartsdr_priv_data *priv;
     RIG *rig = props_rig(&priv);
     char line[256];
-    size_t room = sizeof(priv->props[SMARTSDR_P_TX_ANT_LIST].sval);
+    size_t room = sizeof(priv->slices[0].tx_ant_list.sval);
 
     snprintf(line, sizeof(line),
              "S1|slice 0 tx_ant_list=%s",
              "ANT1,ANT2,XVTA,XVTB,ANT3,ANT4,ANT5,ANT6,ANT7,ANT8,ANT9,ANT10,ANT11,ANT12");
     smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE, line);
 
-    TEST_CHECK(strlen(priv->props[SMARTSDR_P_TX_ANT_LIST].sval) == room - 1);
+    TEST_CHECK(!priv->slices[0].tx_ant_list.seen);
+    TEST_CHECK(strlen(priv->slices[0].tx_ant_list.sval) == room - 1);
     TEST_MSG("stored %zu characters in a %zu-byte field",
-             strlen(priv->props[SMARTSDR_P_TX_ANT_LIST].sval), room);
+             strlen(priv->slices[0].tx_ant_list.sval), room);
 
-    TEST_CHECK(strncmp(priv->props[SMARTSDR_P_TX_ANT_LIST].sval,
+    TEST_CHECK(strncmp(priv->slices[0].tx_ant_list.sval,
                        "ANT1,ANT2,XVTA", 14) == 0);
-    TEST_MSG("stored \"%s\"", priv->props[SMARTSDR_P_TX_ANT_LIST].sval);
+    TEST_MSG("stored \"%s\"", priv->slices[0].tx_ant_list.sval);
 
     rig_cleanup(rig);
 }

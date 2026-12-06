@@ -322,12 +322,7 @@ int smartsdr_tx_prepare(RIG *rig)
     smartsdr_state_lock(priv);
     generation = priv->session_gen;
     routed = priv->dax_tx_routed;
-    tx_slice = smartsdr_own_split_slice(priv);
-
-    if (tx_slice < 0)
-    {
-        tx_slice = priv->slicenum;
-    }
+    tx_slice = smartsdr_ptt_slice(priv);
 
     holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);
     smartsdr_state_unlock(priv);

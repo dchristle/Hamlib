@@ -201,12 +201,25 @@ static const struct
 };
 
 
-void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
-                           const char *line)
+static struct smartsdr_prop_value *slice_prop(struct smartsdr_priv_data *priv,
+                                             int slice, int idx)
+{
+    switch (idx)
+    {
+    case SMARTSDR_P_RXANT:       return &priv->slices[slice].rxant;
+    case SMARTSDR_P_TXANT:       return &priv->slices[slice].txant;
+    case SMARTSDR_P_TX_ANT_LIST: return &priv->slices[slice].tx_ant_list;
+    default:                     return slice == priv->slicenum ? &priv->props[idx] : NULL;
+    }
+}
+
+
+static void absorb_props(struct smartsdr_priv_data *priv, int object, int slice,
+                         const char *line)
 {
     int i;
 
-    if (priv == NULL || line == NULL)
+    if (priv == NULL || line == NULL || slice < 0 || slice >= SMARTSDR_MAX_SLICES)
     {
         return;
     }
@@ -220,6 +233,9 @@ void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
         {
             continue;
         }
+
+        struct smartsdr_prop_value *prop = slice_prop(priv, slice, i);
+        if (!prop) { continue; }
 
         v = smartsdr_status_find(line, smartsdr_props[i].key);
 
@@ -238,19 +254,25 @@ void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
              * this backend knows is different: that is the radio's state, and
              * a reader is better told the mode is unavailable than told a
              * stale one. */
-            if (*v == '\0' || *v == ' ' || *v == '\n')
+            if (i != SMARTSDR_P_TX_ANT_LIST && (*v == '\0' || *v == ' ' || *v == '\n'))
             {
                 continue;
             }
 
             while (v[n] != '\0' && v[n] != ' ' && v[n] != '\n'
-                    && n + 1 < sizeof(priv->props[i].sval))
+                    && n + 1 < sizeof(prop->sval))
             {
-                priv->props[i].sval[n] = v[n];
+                prop->sval[n] = v[n];
                 n++;
             }
 
-            priv->props[i].sval[n] = '\0';
+            prop->sval[n] = '\0';
+            if (i == SMARTSDR_P_TX_ANT_LIST && v[n] && v[n] != ' ' && v[n] != '\n')
+            {
+                /* A truncated port name could match a different antenna. */
+                prop->seen = 0;
+                continue;
+            }
         }
         else
         {
@@ -266,33 +288,53 @@ void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
                 continue;
             }
 
-            priv->props[i].dval = d;
-            priv->props[i].ival = (int)d;
+            prop->dval = d;
+            prop->ival = (int)d;
         }
 
-        priv->props[i].seen = 1;
-        priv->props[i].stamp_ms = smartsdr_now_ms();
+        prop->seen = 1;
+        prop->stamp_ms = smartsdr_now_ms();
     }
+}
+
+
+void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
+                           const char *line)
+{
+    if (priv) { absorb_props(priv, object, priv->slicenum, line); }
+}
+
+void smartsdr_slice_props_absorb(struct smartsdr_priv_data *priv, int slice,
+                                const char *line)
+{
+    absorb_props(priv, SMARTSDR_OBJ_SLICE, slice, line);
 }
 
 
 /* A property is usable once the radio has reported it and, when an expiry is
  * configured, has done so recently enough. */
-int smartsdr_prop_valid(const struct smartsdr_priv_data *priv, int idx)
+int smartsdr_value_valid(const struct smartsdr_priv_data *priv,
+                         const struct smartsdr_prop_value *prop)
 {
-    if (!priv->props[idx].seen)
+    if (!prop->seen)
     {
         return 0;
     }
 
     if (priv->status_timeout_ms > 0
-            && (smartsdr_now_ms() - priv->props[idx].stamp_ms)
+            && (smartsdr_now_ms() - prop->stamp_ms)
             > priv->status_timeout_ms)
     {
         return 0;
     }
 
     return 1;
+}
+
+
+int smartsdr_prop_valid(struct smartsdr_priv_data *priv, int idx)
+{
+    return smartsdr_value_valid(priv, slice_prop(priv, priv->slicenum, idx));
 }
 
 
@@ -375,20 +417,21 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
     {
         smartsdr_state_lock(priv);
 
+        struct smartsdr_prop_value *prop = slice_prop(priv, priv->slicenum, idx);
         if (smartsdr_props[idx].is_string)
         {
-            strncpy(priv->props[idx].sval, value,
-                    sizeof(priv->props[idx].sval) - 1);
-            priv->props[idx].sval[sizeof(priv->props[idx].sval) - 1] = '\0';
+            strncpy(prop->sval, value,
+                    sizeof(prop->sval) - 1);
+            prop->sval[sizeof(prop->sval) - 1] = '\0';
         }
         else
         {
-            priv->props[idx].dval = strtod(value, NULL);
-            priv->props[idx].ival = (int)priv->props[idx].dval;
+            prop->dval = strtod(value, NULL);
+            prop->ival = (int)prop->dval;
         }
 
-        priv->props[idx].seen = 1;
-        priv->props[idx].stamp_ms = smartsdr_now_ms();
+        prop->seen = 1;
+        prop->stamp_ms = smartsdr_now_ms();
         smartsdr_state_unlock(priv);
     }
 

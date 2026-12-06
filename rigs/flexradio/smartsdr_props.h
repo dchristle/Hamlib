@@ -58,10 +58,14 @@ extern int smartsdr_status_as_long(const char *v, long *out);
 /* Update tracked properties from one status line of the given object. */
 extern void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
                                   const char *line);
+extern void smartsdr_slice_props_absorb(struct smartsdr_priv_data *priv, int slice,
+                                       const char *line);
 
 /* Whether a property is usable: the radio has reported it and, when an expiry
  * is configured, has done so recently enough. */
-extern int smartsdr_prop_valid(const struct smartsdr_priv_data *priv, int idx);
+extern int smartsdr_value_valid(const struct smartsdr_priv_data *priv,
+                               const struct smartsdr_prop_value *prop);
+extern int smartsdr_prop_valid(struct smartsdr_priv_data *priv, int idx);
 
 /* Build the command that assigns a property, into a buffer of out_len bytes.
  * Returns 0, or -1 when the index names no property or the command does not

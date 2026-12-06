@@ -125,6 +125,10 @@ static int smartsdr_tcp_pop_line(struct smartsdr_priv_data *priv,
 
     memcpy(line_out, priv->tcp_asm_buf, linelen);
     line_out[linelen] = 0;
+    if (linelen > 0 && line_out[linelen - 1] == '\r')
+    {
+        line_out[linelen - 1] = 0;
+    }
 
     {
         size_t rest = priv->tcp_asm_len - linelen - 1U;
@@ -173,20 +177,21 @@ static void smartsdr_reply_deliver(struct smartsdr_priv_data *priv,
                                    const char *line)
 {
     struct smartsdr_reply_waiter *waiter;
-    const char *bar = strchr(line, '|');
-    unsigned status = 0U;
-    int seq = -1;
-
-    if (sscanf(line + 1, "%d", &seq) != 1)
+    char *bar, *end;
+    long seq = strtol(line + 1, &bar, 10);
+    if (bar == line + 1 || *bar != '|' || seq < 0 || seq > 999999)
     {
-        rig_debug(RIG_DEBUG_WARN, "%s: R-line carries no sequence: %s\n",
-                  __func__, line);
         return;
     }
 
-    if (bar != NULL)
+    /* A malformed status must never acknowledge a write to the radio. */
+    const char *word = bar + 1;
+    unsigned long status = strtoul(word, &end, 16);
+    if (!isxdigit((unsigned char)*word) || end - word > 8 ||
+            (*end != '|' && *end != '\0'))
     {
-        sscanf(bar + 1, "%x", &status);
+        rig_debug(RIG_DEBUG_WARN, "%s: invalid reply status: %s\n", __func__, line);
+        return;
     }
 
     pthread_mutex_lock(&priv->reply_lock);
@@ -206,6 +211,10 @@ static void smartsdr_reply_deliver(struct smartsdr_priv_data *priv,
             waiter->resp_buf[waiter->resp_buf_len - 1] = 0;
         }
 
+        if (status == 0 && waiter->on_success)
+        {
+            waiter->on_success(waiter->on_success_arg);
+        }
         waiter->answered = 1;
         break;
     }
@@ -215,7 +224,7 @@ static void smartsdr_reply_deliver(struct smartsdr_priv_data *priv,
 
     if (waiter == NULL)
     {
-        rig_debug(RIG_DEBUG_TRACE, "%s: nobody waiting for R%d\n", __func__,
+        rig_debug(RIG_DEBUG_TRACE, "%s: nobody waiting for R%ld\n", __func__,
                   seq);
     }
 }
@@ -502,8 +511,9 @@ void smartsdr_command_or_warn(RIG *rig, char *cmd)
 }
 
 
-int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
-                              char *resp_buf, int resp_buf_len)
+static int smartsdr_send_command(RIG *rig, char *cmd_buf,
+                                 char *resp_buf, int resp_buf_len,
+                                 void (*on_success)(void *), void *arg)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct smartsdr_reply_waiter waiter;
@@ -538,6 +548,8 @@ int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
     if (priv->seqnum > 999999) { priv->seqnum = 0; }
 
     waiter.seq = priv->seqnum++;
+    waiter.on_success = on_success;
+    waiter.on_success_arg = arg;
 
     /* Enrol before the command goes out: the radio can answer it before this
      * thread runs again. */
@@ -917,6 +929,18 @@ int smartsdr_prepare_slice_panafall(RIG *rig, double freq_mhz)
     RETURNFUNC(RIG_OK);
 }
 
+
+int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
+                              char *resp_buf, int resp_buf_len)
+{
+    return smartsdr_send_command(rig, cmd_buf, resp_buf, resp_buf_len, NULL, NULL);
+}
+
+int smartsdr_transaction_on_success(RIG *rig, char *cmd,
+        void (*on_success)(void *), void *arg)
+{
+    return smartsdr_send_command(rig, cmd, NULL, 0, on_success, arg);
+}
 
 int smartsdr_transaction(RIG *rig, char *buf)
 {
@@ -1325,7 +1349,8 @@ static void smartsdr_absorb_meter_status(struct smartsdr_priv_data *priv,
 static int smartsdr_parse_S(RIG *rig, char *s)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    char slice_tag[24];
+    char *end;
+    long slice;
     const char *slicep;
     const char *p;
     freq_t cache_freq = 0;
@@ -1380,29 +1405,31 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
     slicep = strstr(s, "|slice ");
 
-    if (slicep != NULL)
-    {
-        /* Slices belong to the radio, so track every slice well enough to
-         * answer split queries, not just the one this rig is bound to. */
-        smartsdr_slice_info_absorb(priv, (int)strtol(slicep + 7, NULL, 10), s);
-    }
-
-    snprintf(slice_tag, sizeof(slice_tag), "|slice %d ", priv->slicenum);
-
-    if (strstr(s, slice_tag) == NULL)
+    if (!slicep)
     {
         smartsdr_state_unlock(priv);
         return RIG_OK;
     }
 
-    if (!priv->slices[priv->slicenum].in_use
-            && smartsdr_status_find(s, "in_use"))
+    slice = strtol(slicep + 7, &end, 10);
+    if (end == slicep + 7 || *end != ' ' || slice < 0 || slice >= SMARTSDR_MAX_SLICES)
+    {
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
+    smartsdr_slice_info_absorb(priv, (int)slice, s);
+    if (!priv->slices[slice].in_use && smartsdr_status_find(s, "in_use"))
     {
         smartsdr_state_unlock(priv);
         return RIG_OK;
     }
 
-    smartsdr_props_absorb(priv, SMARTSDR_OBJ_SLICE, s);
+    smartsdr_slice_props_absorb(priv, (int)slice, s);
+    if (slice != priv->slicenum)
+    {
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
 
     /* Use " pan=" so audio_pan=... is not mistaken for pan=. */
     p = strstr(s, " pan=");
