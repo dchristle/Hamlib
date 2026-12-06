@@ -62,7 +62,8 @@ extern int smartsdr_meter_read(RIG *rig, int slot, double *val);
 extern int smartsdr_spectrum_start(RIG *rig);
 extern void smartsdr_spectrum_stop(RIG *rig);
 extern void smartsdr_apply_tx_audio_source(RIG *rig);
-extern void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv);
+extern void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv,
+                                      uint64_t generation, unsigned reason);
 
 /* ------------------------------------------------------------------ */
 /* Backend stream callbacks                                            */

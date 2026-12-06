@@ -231,7 +231,6 @@ struct smartsdr_priv_data
      * a reader gets an error instead of waiting forever. */
     HAMLIB_ATOMIC int session_lost;
     unsigned session_lost_reason;       /* RIG_COMM_REASON_* */
-    uint64_t session_loss_seq;          /* Incremented on each session loss */
     uint64_t session_gen;               /* Incremented on each open/reconnect */
     uint8_t auto_reconnect;             /* config: rebuild the session on loss */
     HAMLIB_ATOMIC int reconnect_running;
@@ -244,6 +243,9 @@ struct smartsdr_priv_data
     pthread_t keepalive_thread;         /* Sends ping every 10s */
     HAMLIB_ATOMIC int wan_register_running;
     pthread_t wan_register_thread;      /* WAN: client udp_register + ping */
+    /* Pins the control connection while a stream operation uses radio resources. */
+    pthread_mutex_t stream_session_mutex;
+    struct smartsdr_stream_state *tx_stream; /* Protected by stream_lock */
     pthread_mutex_t tcp_mutex;          /* Serializes writers to the socket */
 
     /* One thread owns the read side of the control connection: it absorbs

@@ -961,6 +961,8 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
 
+    uint64_t generation;
+
     smartsdr_state_lock(priv);
 
     if (priv->session_lost)
@@ -971,7 +973,7 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
 
     priv->session_lost_reason = reason;
     priv->session_lost = 1;
-    priv->session_loss_seq++;
+    generation = priv->session_gen;
     smartsdr_state_unlock(priv);
 
     /* Reason before status: an application polls the status and then reads
@@ -980,10 +982,7 @@ void smartsdr_session_lost(RIG *rig, unsigned reason)
     STATE(rig)->comm_reason = (rig_comm_reason_t)reason;
     STATE(rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
 
-    /* Fail open RX streams immediately rather than waiting for the UDP
-     * dispatcher's recvfrom() timeout or risking a rapid reconnect/disconnect
-     * cycle slipping past a boolean latch. */
-    smartsdr_fail_open_streams(priv);
+    smartsdr_fail_open_streams(priv, generation, reason);
 
     rig_debug(RIG_DEBUG_ERR, "%s: lost the radio: %s\n", __func__,
               rig_strcommreason((rig_comm_reason_t)reason));
@@ -1439,8 +1438,11 @@ static int smartsdr_reestablish(RIG *rig)
      * registration below, which takes it for every command. Advance
      * session_gen before swapping the socket so any concurrent close from the
      * old session cannot issue teardown commands on the new one. */
+    pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_state_lock(priv);
     priv->session_gen++;
+    priv->tx_dax_enabled = 0;
+    priv->dax_tx_routed = 0;
     priv->client_handle = 0;
     smartsdr_state_unlock(priv);
 
@@ -1448,6 +1450,7 @@ static int smartsdr_reestablish(RIG *rig)
     network_close(rp);
     retval = port_open(rp);
     pthread_mutex_unlock(&priv->tcp_mutex);
+    pthread_mutex_unlock(&priv->stream_session_mutex);
 
     if (retval != RIG_OK)
     {
@@ -1542,8 +1545,10 @@ static void *smartsdr_reconnect_loop(void *arg)
             rig_debug(RIG_DEBUG_VERBOSE, "%s: session re-established\n",
                       __func__);
             delay_ms = SMARTSDR_RECONNECT_MIN_MS;
+            smartsdr_state_lock(priv);
             priv->session_lost_reason = RIG_COMM_REASON_NONE;
             priv->session_lost = 0;
+            smartsdr_state_unlock(priv);
             STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
             STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
         }

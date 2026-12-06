@@ -311,6 +311,8 @@ int smartsdr_tx_prepare(RIG *rig)
     char cmd[64];
     int tx_slice;
     int holds_tx;
+    int routed;
+    uint64_t generation;
     int retval;
 
     /* The transmit slice of a split this rig set up, otherwise its own
@@ -318,6 +320,8 @@ int smartsdr_tx_prepare(RIG *rig)
      * transmit slice set up by someone else is not followed; split_slice
      * pins one. */
     smartsdr_state_lock(priv);
+    generation = priv->session_gen;
+    routed = priv->dax_tx_routed;
     tx_slice = smartsdr_own_split_slice(priv);
 
     if (tx_slice < 0)
@@ -332,7 +336,7 @@ int smartsdr_tx_prepare(RIG *rig)
      * it accompanies tx=, so both operands are needed to route this slice's
      * DAX audio to the transmitter. DAX channels are 1-based, matching the
      * channel the TX stream binds. The routing holds for the session. */
-    if (!priv->dax_tx_routed)
+    if (!routed)
     {
         SNPRINTF(cmd, sizeof(cmd), "dax audio set %d slice=%d tx=1",
                  priv->slicenum + 1, priv->slicenum);
@@ -343,7 +347,14 @@ int smartsdr_tx_prepare(RIG *rig)
             return retval;
         }
 
+        smartsdr_state_lock(priv);
+        if (priv->session_gen != generation)
+        {
+            smartsdr_state_unlock(priv);
+            return -RIG_EIO;
+        }
         priv->dax_tx_routed = 1;
+        smartsdr_state_unlock(priv);
     }
 
     /* Claimed only when the status says another slice has it, which also

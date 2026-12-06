@@ -47,6 +47,41 @@
 #include "smartsdr_slice.h"
 #include "smartsdr_stream.h"
 
+/* A successful check pins the control socket until the caller releases the
+ * mutex. TX waits and thread joins must run outside this critical section. */
+static int smartsdr_lock_stream_session(struct smartsdr_priv_data *priv,
+                                       const struct smartsdr_stream_state *ss)
+{
+    pthread_mutex_lock(&priv->stream_session_mutex);
+
+    if (priv->session_lost || priv->session_gen != ss->session_gen)
+    {
+        pthread_mutex_unlock(&priv->stream_session_mutex);
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* The frontend PTT path takes the recursive rig API lock. Take it before
+ * the session mutex, as a frontend call into this backend may hold it. */
+static int smartsdr_stream_ptt(struct smartsdr_stream_state *ss, ptt_t ptt)
+{
+    struct smartsdr_priv_data *priv = STATE(ss->rig)->priv;
+    int retval = -RIG_EIO;
+
+    rig_lock(ss->rig, 1);
+    if (smartsdr_lock_stream_session(priv, ss))
+    {
+        retval = rig_set_ptt(ss->rig, RIG_VFO_CURR, ptt);
+        pthread_mutex_unlock(&priv->stream_session_mutex);
+    }
+    rig_lock(ss->rig, 0);
+    return retval;
+}
+
+
 /* RX: host-clock anchor cadence in packets when the radio provides no
  * absolute time (default DAX: TSI=OTHER, sample-count fractional) */
 #define SMARTSDR_HOST_ANCHOR_EVERY_PKTS 64
@@ -72,13 +107,21 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
                                     struct rig_stream *stream,
                                     const struct rig_stream_tx_target *tgt)
 {
+    struct smartsdr_priv_data *priv = STATE(ss->rig)->priv;
+
     /* A scheduled burst readies the transmitter while it waits, so that at
      * its start keying is only xmit 1. A failure here is left for the keying
      * to report. */
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_SOB)
             && (tgt->flags & RIG_STREAM_TIME_FLAG_TX_TIMED))
     {
+        if (!smartsdr_lock_stream_session(priv, ss))
+        {
+            return 0;
+        }
+
         (void)smartsdr_tx_prepare(ss->rig);
+        pthread_mutex_unlock(&priv->stream_session_mutex);
     }
 
     if (tgt->flags & RIG_STREAM_TIME_FLAG_TX_TIMED)
@@ -126,7 +169,7 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_SOB))
     {
-        if (rig_set_ptt(ss->rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK)
+        if (smartsdr_stream_ptt(ss, RIG_PTT_ON) == RIG_OK)
         {
             ss->tx_ptt_keyed = 1;
         }
@@ -134,7 +177,7 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_EOB))
     {
-        rig_set_ptt(ss->rig, RIG_VFO_CURR, RIG_PTT_OFF);
+        smartsdr_stream_ptt(ss, RIG_PTT_OFF);
         ss->tx_ptt_keyed = 0;
     }
 
@@ -844,7 +887,7 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
     return RIG_OK;
 }
 
-int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
+static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct smartsdr_stream_state *ss;
@@ -856,6 +899,21 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: type=%d is_iq=%d is_rx=%d\n",
               __func__, stream->type, is_iq, is_rx);
+
+    if (!is_rx)
+    {
+        int occupied;
+
+        /* Frontend close releases its slot before the worker is joined and
+         * the old DAX routing has been returned to the radio. */
+        pthread_mutex_lock(&priv->stream_lock);
+        occupied = priv->tx_stream && priv->tx_stream->session_gen == priv->session_gen;
+        pthread_mutex_unlock(&priv->stream_lock);
+        if (occupied)
+        {
+            return -RIG_EINVAL;
+        }
+    }
 
     ss = calloc(1, sizeof(*ss));
 
@@ -912,51 +970,44 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
 
     ss->running = 1;
 
-    if (is_rx)
+    /* Publish under the same lock used to deliver loss. A loss that already
+     * passed this table cannot leave a newly registered stream waiting. */
+    pthread_mutex_lock(&priv->stream_lock);
+    if (priv->session_lost)
     {
-        /* RX has no thread of its own: the rig's dispatcher delivers packets
-         * once the stream is in the table. */
+        retval = -RIG_EIO;
+    }
+    else if (is_rx)
+    {
         int slot;
-        int placed = 0;
-
-        pthread_mutex_lock(&priv->stream_lock);
+        retval = -RIG_EINTERNAL;
 
         for (slot = 0; slot < SMARTSDR_MAX_RX_STREAMS; slot++)
         {
-            if (priv->rx_streams[slot] == NULL)
+            if (!priv->rx_streams[slot])
             {
                 priv->rx_streams[slot] = ss;
-                placed = 1;
+                retval = RIG_OK;
                 break;
             }
         }
-
-        pthread_mutex_unlock(&priv->stream_lock);
-
-        if (!placed)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: no free RX stream slot\n", __func__);
-            ss->running = 0;
-            priv->pan_waterfall_bind_pan_id = 0U;
-            smartsdr_stream_release_udp(rig);
-            free(ss);
-            return -RIG_EINTERNAL;
-        }
+    }
+    else if (pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss) == 0)
+    {
+        priv->tx_stream = ss;
     }
     else
     {
-        int err = pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss);
+        retval = -RIG_EINTERNAL;
+    }
+    pthread_mutex_unlock(&priv->stream_lock);
 
-        if (err)
-        {
-            rig_debug(RIG_DEBUG_ERR, "%s: thread create failed: %s\n",
-                      __func__, strerror(err));
-            ss->running = 0;
-            priv->pan_waterfall_bind_pan_id = 0U;
-            smartsdr_stream_release_udp(rig);
-            free(ss);
-            return -RIG_EINTERNAL;
-        }
+    if (retval != RIG_OK)
+    {
+        priv->pan_waterfall_bind_pan_id = 0U;
+        smartsdr_stream_release_udp(rig);
+        free(ss);
+        return retval;
     }
 
     priv->pan_waterfall_bind_pan_id = 0U;
@@ -964,16 +1015,15 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
     return RIG_OK;
 }
 
-static int smartsdr_stream_session_current(
-    struct smartsdr_priv_data *priv,
-    const struct smartsdr_stream_state *ss)
+int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
 {
-    int current;
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    int retval;
 
-    smartsdr_state_lock(priv);
-    current = (ss->session_gen == priv->session_gen) && !priv->session_lost;
-    smartsdr_state_unlock(priv);
-    return current;
+    pthread_mutex_lock(&priv->stream_session_mutex);
+    retval = priv->session_lost ? -RIG_EIO : smartsdr_stream_open_locked(rig, stream);
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+    return retval;
 }
 
 int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
@@ -1016,47 +1066,42 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
     else
     {
         pthread_join(ss->thread, NULL);
-
-        /* A burst this stream keyed and never ended -- closed mid-burst, or
-         * written without an EOB -- would otherwise leave the radio on the
-         * air with nothing feeding it. Re-check session generation after
-         * joining so a concurrent reconnect is never unkeyed. */
-        if (ss->tx_ptt_keyed)
-        {
-            if (smartsdr_stream_session_current(priv, ss))
-            {
-                rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
-            }
-
-            ss->tx_ptt_keyed = 0;
-        }
     }
 
-    if (smartsdr_stream_session_current(priv, ss))
+    if (ss->tx_ptt_keyed)
     {
-        /* Remove stream on radio */
+        smartsdr_stream_ptt(ss, RIG_PTT_OFF);
+    }
+
+    if (smartsdr_lock_stream_session(priv, ss))
+    {
         snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
         (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+
+        if (ss->pan_created_by_us && ss->pan_id != 0)
+        {
+            snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
+            (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        }
+
+        if (!stream_type_is_rx(stream->type) && priv->tx_dax_enabled)
+        {
+            (void)smartsdr_transaction_resp(rig, "transmit set dax=0", NULL, 0);
+            priv->tx_dax_enabled = 0;
+            smartsdr_apply_tx_audio_source(rig);
+        }
+
+        pthread_mutex_unlock(&priv->stream_session_mutex);
     }
 
-    /* If we created a panadapter, remove it */
-    if (ss->pan_created_by_us && ss->pan_id != 0
-            && smartsdr_stream_session_current(priv, ss))
+    if (!stream_type_is_rx(stream->type))
     {
-        snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
-        (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
-    }
-
-    /* Hand the microphone back: leaving the radio on DAX would silence
-     * the operator's own transmit once this stream is gone. */
-    if (!stream_type_is_rx(stream->type) && priv->tx_dax_enabled
-            && smartsdr_stream_session_current(priv, ss))
-    {
-        (void)smartsdr_transaction_resp(rig, "transmit set dax=0", NULL, 0);
-        priv->tx_dax_enabled = 0;
-
-        /* Put the configured source back, in case it was not dax. */
-        smartsdr_apply_tx_audio_source(rig);
+        pthread_mutex_lock(&priv->stream_lock);
+        if (priv->tx_stream == ss)
+        {
+            priv->tx_stream = NULL;
+        }
+        pthread_mutex_unlock(&priv->stream_lock);
     }
 
     smartsdr_stream_release_udp(rig);
@@ -2081,16 +2126,20 @@ static void smartsdr_dispatch_to_stream(struct smartsdr_stream_state *ss,
 /* Nothing more will arrive once the radio is gone, so fail every open buffer
  * and let readers see -RIG_EIO rather than wait out a timeout that will never
  * be satisfied. */
-void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv)
+static void smartsdr_fail_stream(struct smartsdr_stream_state *ss,
+                                 uint64_t generation, unsigned reason)
 {
-    unsigned reason;
-    int i;
+    if (ss && ss->session_gen == generation)
+    {
+        ss->running = 0;
+        stream_mark_failed(ss->stream, reason);
+    }
+}
 
-    smartsdr_state_lock(priv);
-    reason = priv->session_lost_reason != RIG_COMM_REASON_NONE
-             ? priv->session_lost_reason
-             : RIG_COMM_REASON_SOCKET_ERROR;
-    smartsdr_state_unlock(priv);
+void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv,
+                               uint64_t generation, unsigned reason)
+{
+    int i;
 
     rig_debug(RIG_DEBUG_ERR, "%s: session lost, failing open streams\n",
               __func__);
@@ -2098,12 +2147,10 @@ void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv)
 
     for (i = 0; i < SMARTSDR_MAX_RX_STREAMS; i++)
     {
-        if (priv->rx_streams[i])
-        {
-            stream_mark_failed(priv->rx_streams[i]->stream, reason);
-        }
+        smartsdr_fail_stream(priv->rx_streams[i], generation, reason);
     }
 
+    smartsdr_fail_stream(priv->tx_stream, generation, reason);
     pthread_mutex_unlock(&priv->stream_lock);
 }
 
@@ -2141,7 +2188,6 @@ static void *smartsdr_dispatch_thread(void *arg)
     uint8_t pkt_buf[8192];
     float sample_buf[4096];
     int64_t last_nudge_s = 0;
-    uint64_t last_loss_seq = 0;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: dispatch thread started\n", __func__);
 
@@ -2153,19 +2199,6 @@ static void *smartsdr_dispatch_thread(void *arg)
         struct smartsdr_stream_state *ss = NULL;
         int nbytes;
         int i;
-        int lost;
-        uint64_t loss_seq;
-
-        smartsdr_state_lock(priv);
-        lost = priv->session_lost;
-        loss_seq = priv->session_loss_seq;
-        smartsdr_state_unlock(priv);
-
-        if (lost && loss_seq != last_loss_seq)
-        {
-            smartsdr_fail_open_streams(priv);
-            last_loss_seq = loss_seq;
-        }
 
         if (priv->nat_traversal)
         {
@@ -2213,7 +2246,7 @@ static void *smartsdr_dispatch_thread(void *arg)
 
         for (i = 0; i < SMARTSDR_MAX_RX_STREAMS; i++)
         {
-            if (priv->rx_streams[i]
+            if (priv->rx_streams[i] && priv->rx_streams[i]->running
                     && priv->rx_streams[i]->vita_stream_id == hdr.stream_id)
             {
                 ss = priv->rx_streams[i];
@@ -2291,20 +2324,6 @@ static void *smartsdr_tx_thread(void *arg)
 
     while (ss->running)
     {
-        /* A dead radio cannot accept samples either; fail the buffer so the
-         * writer is told instead of filling it forever. */
-        if (priv->session_lost)
-        {
-            unsigned reason = priv->session_lost_reason != RIG_COMM_REASON_NONE
-                              ? priv->session_lost_reason
-                              : RIG_COMM_REASON_SOCKET_ERROR;
-
-            rig_debug(RIG_DEBUG_ERR, "%s: session lost, failing the stream\n",
-                      __func__);
-            stream_mark_failed(stream, reason);
-            break;
-        }
-
         if (stream->paused)
         {
             hl_usleep(10 * 1000);
@@ -2416,6 +2435,11 @@ static void *smartsdr_tx_thread(void *arg)
             continue;
         }
 
+        if (!ss->running || !smartsdr_lock_stream_session(priv, ss))
+        {
+            break;
+        }
+
         if (sendto(priv->udp_sock, (char *)pkt_buf, pkt_len, 0,
                    (struct sockaddr *)&priv->radio_udp_addr,
                    sizeof(priv->radio_udp_addr)) < 0)
@@ -2423,7 +2447,7 @@ static void *smartsdr_tx_thread(void *arg)
             rig_debug(RIG_DEBUG_WARN, "%s: TX sendto failed: %s\n",
                       __func__, strerror(errno));
         }
-
+        pthread_mutex_unlock(&priv->stream_session_mutex);
     }
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: TX thread exiting\n", __func__);
