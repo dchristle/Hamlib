@@ -368,7 +368,7 @@ void test_split_on_preserves_existing_tx_slice_through_ptt(void)
     smartsdr_mock_push_status(&m, "slice 0 tx=0");
     smartsdr_mock_push_status(&m,
                               "slice 1 in_use=1 RF_frequency=14.200000 "
-                              "index_letter=B mode=USB tx=1 active=0");
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB tx=1 active=0");
 
     for (waited = 0; waited < 1000 && !ready; waited += 10)
     {
@@ -379,6 +379,7 @@ void test_split_on_preserves_existing_tx_slice_through_ptt(void)
     }
 
     TEST_ASSERT(ready);
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
     smartsdr_mock_forget(&m);
 
     TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
@@ -425,7 +426,7 @@ void test_removed_slice_clears_stale_tx_flag(void)
     smartsdr_mock_push_status(&m, "slice 0 tx=0");
     smartsdr_mock_push_status(&m,
                               "slice 1 in_use=1 RF_frequency=14.200000 "
-                              "index_letter=B mode=USB tx=1 active=0");
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB tx=1 active=0");
 
     for (waited = 0; waited < 1000 && !ready; waited += 10)
     {
@@ -440,7 +441,7 @@ void test_removed_slice_clears_stale_tx_flag(void)
     smartsdr_state_lock(priv);
     TEST_CHECK(smartsdr_tx_slice(priv) == 1);
     smartsdr_slice_info_absorb(priv, 1, "slice 1 in_use=0");
-    TEST_CHECK(priv->slices[1].tx == 0);
+    TEST_CHECK(priv->slices[1].tx_order == 0);
     TEST_CHECK(smartsdr_tx_slice(priv) != 1);
     smartsdr_state_unlock(priv);
 
@@ -467,7 +468,7 @@ void test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx(void)
     smartsdr_mock_push_status(&m, "slice 0 tx=0");
     smartsdr_mock_push_status(&m,
                               "slice 1 in_use=1 RF_frequency=14.200000 "
-                              "index_letter=B mode=USB tx=1 active=0");
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB tx=1 active=0");
 
     for (waited = 0; waited < 1000 && !ready; waited += 10)
     {
@@ -485,7 +486,7 @@ void test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx(void)
     smartsdr_mock_push_status(&m, "slice 1 tx=0");
     smartsdr_mock_push_status(&m,
                               "slice 2 in_use=1 RF_frequency=14.300000 "
-                              "index_letter=C mode=USB tx=1 active=0");
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE " index_letter=C mode=USB tx=1 active=0");
 
     ready = 0;
 
@@ -493,7 +494,7 @@ void test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx(void)
     {
         usleep(10 * 1000);
         smartsdr_state_lock(priv);
-        ready = priv->slices[2].in_use && priv->slices[2].tx;
+        ready = priv->slices[2].in_use && priv->slices[2].tx_order;
         smartsdr_state_unlock(priv);
     }
 
@@ -514,6 +515,153 @@ void test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx(void)
 }
 
 
+static void wait_for_slice_frequency(RIG *rig, int slice, double hz)
+{
+    struct smartsdr_priv_data *priv = priv_of(rig);
+    int64_t deadline = smartsdr_now_ms() + 5000;
+    int ready;
+
+    do
+    {
+        smartsdr_state_lock(priv);
+        ready = priv->slices[slice].in_use && priv->slices[slice].freq_hz == hz;
+        smartsdr_state_unlock(priv);
+        if (ready)
+        {
+            return;
+        }
+        usleep(10000);
+    }
+    while (smartsdr_now_ms() < deadline);
+    TEST_ASSERT(ready);
+}
+
+
+void test_multiflex_split_respects_slice_owner(void)
+{
+    struct smartsdr_mock m;
+    split_t split;
+    vfo_t tx_vfo;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 RF_frequency=7.125 "
+                              "client_handle=0xDEADBEEF tx=1");
+    wait_for_slice_frequency(rig, 1, 7125000);
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14251000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 14.251000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1"));
+    close_on_mock(rig, &m);
+}
+
+
+void test_split_tracks_owner_reported_after_tx(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 tx=1");
+    smartsdr_mock_push_status(&m, "slice 2 in_use=1 tx=1");
+    smartsdr_mock_push_status(&m, "slice 2 client_handle=0x" SMARTSDR_MOCK_HANDLE);
+    smartsdr_mock_push_status(&m, "slice 1 client_handle=0x" SMARTSDR_MOCK_HANDLE
+                              " RF_frequency=7.125");
+    wait_for_slice_frequency(rig, 1, 7125000);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14251000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 14.251000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    close_on_mock(rig, &m);
+}
+
+
+void test_reopen_discards_previous_split_selection(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 tx=1 RF_frequency=7.125 "
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE);
+    wait_for_slice_frequency(rig, 1, 7125000);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_ASSERT(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    smartsdr_mock_reply(&m, "slice create", "2");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    close_on_mock(rig, &m);
+}
+
+
+void test_failed_split_assignment_releases_slice_and_can_retry(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_reply(&m, "slice create", "1");
+    smartsdr_mock_fail(&m, "slice set 1 tx=1", "5000000D");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) != RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+
+    smartsdr_mock_reply(&m, "slice create", "2");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    close_on_mock(rig, &m);
+}
+
+
+void test_split_recreates_removed_slice_after_foreign_reuse(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);
+    smartsdr_mock_reply(&m, "slice create", "1");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_push_status(&m, "slice 1 in_use=0");
+    smartsdr_mock_push_status(&m, "slice 0 tx=1");
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 RF_frequency=7.125 "
+                              "client_handle=0xDEADBEEF tx=0");
+    wait_for_slice_frequency(rig, 1, 7125000);
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14251000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 14.251000"));
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_MAIN) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "split_mode_sends_the_width_after_the_mode", test_split_mode_sends_the_width_after_the_mode },
@@ -529,5 +677,10 @@ TEST_LIST =
     { "split_on_preserves_existing_tx_slice_through_ptt", test_split_on_preserves_existing_tx_slice_through_ptt },
     { "removed_slice_clears_stale_tx_flag", test_removed_slice_clears_stale_tx_flag },
     { "split_freq_and_ptt_stay_aligned_after_gui_moves_tx", test_split_freq_and_ptt_stay_aligned_after_gui_moves_tx },
+    { "multiflex_split_respects_slice_owner", test_multiflex_split_respects_slice_owner },
+    { "split_tracks_owner_reported_after_tx", test_split_tracks_owner_reported_after_tx },
+    { "reopen_discards_previous_split_selection", test_reopen_discards_previous_split_selection },
+    { "failed_split_assignment_releases_slice_and_can_retry", test_failed_split_assignment_releases_slice_and_can_retry },
+    { "split_recreates_removed_slice_after_foreign_reuse", test_split_recreates_removed_slice_after_foreign_reuse },
     { NULL, NULL }
 };
