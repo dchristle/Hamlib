@@ -3773,8 +3773,9 @@ rig_stream_read(RIG *rig,
  * SOB/EOB flags. The scheduled time and SOB apply before the first sample of
  * this write, EOB after its last, so one write carrying both is a whole burst;
  * a write of no samples with EOB ends the burst after everything already
- * written. A muted stream accepts the write for pacing but discards the
- * samples (nothing is transmitted). PCM writes preserve unread samples and
+ * written. For rate-converted TX, EOB finishes the current conversion segment
+ * and follows its filter tail. A muted stream accepts the write for pacing
+ * but discards the samples. PCM writes preserve unread samples and
  * may accept a whole-frame prefix; retry only the unaccepted suffix. A full
  * ring with no progress returns -RIG_ETIMEOUT. Conversion may retain one
  * bounded slice of accepted output until the ring has space. The accepted

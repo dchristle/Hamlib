@@ -3104,10 +3104,19 @@ void test_tx_payload_reports_discarded_suffix(void)
     info.time_valid = 0;
     info.flags = RIG_STREAM_TIME_FLAG_EOB;
     TEST_CHECK(rigctld_stream_write_payload(&stream, input, 0, &info) == RIG_OK);
-    TEST_CHECK(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 1);
-    TEST_CHECK(target.sample_index == marker_index);
+    TEST_CHECK(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 0);
+    size_t total = 0;
+    size_t got;
+
+    while ((got = stream_ringbuf_read(&backend->ringbuf, output, sizeof(output), 0)) > 0)
+    {
+        total += got;
+    }
+
+    TEST_CHECK(total == 4096 * sizeof(float));
+    TEST_ASSERT(rig_stream_pop_tx_target(backend, UINT64_MAX, &target) == 1);
+    TEST_CHECK(target.sample_index == 4096);
     TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
-    TEST_CHECK(stream_conv_pending_frames(backend->conv) > 0);
     rig_stream_close(rig, backend);
 #endif
     rig_stream_config_free(cfg);

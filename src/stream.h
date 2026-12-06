@@ -170,8 +170,7 @@ struct rig_stream
     int tx_target_wake;             /* One-shot wake for target-only writes */
     size_t pending_eob_bytes;       /* Remaining suffix bytes from a partial
                                      * PCM write carrying EOB */
-    int tx_eob_tail_armed;          /* Trailing EOB awaits rate-conv finish */
-    uint64_t tx_eob_tail_index;     /* Current sample_index of that EOB */
+    int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
      * Bounded, drop-oldest; consumers block on write_event_available. */

@@ -3576,6 +3576,94 @@ void test_codec_loopback_roundtrip(void)
 
 
 #ifdef HAVE_SAMPLERATE
+struct resampled_burst_watch
+{
+    rig_stream_t *stream;
+    pthread_mutex_t lock;
+    int releases;
+    uint64_t index[2];
+};
+
+static int record_burst_release(RIG *rig, vfo_t vfo, ptt_t ptt, rig_ptr_t arg)
+{
+    (void)rig;
+    (void)vfo;
+    struct resampled_burst_watch *watch = arg;
+
+    if (ptt == RIG_PTT_OFF)
+    {
+        struct rig_stream_ringbuf *rb = &watch->stream->ringbuf;
+        pthread_mutex_lock(&watch->lock);
+
+        if (watch->releases < 2)
+        {
+            pthread_mutex_lock(&rb->lock);
+            watch->index[watch->releases++] =
+                (rb->write_total - rb->count) / watch->stream->frame_bytes;
+            pthread_mutex_unlock(&rb->lock);
+        }
+
+        pthread_mutex_unlock(&watch->lock);
+    }
+
+    return RIG_OK;
+}
+
+static void test_resampled_bursts_release_after_playout(void)
+{
+    RIG *rig = open_dummy();
+    TEST_ASSERT(rig != NULL);
+    struct rig_stream_caps caps = {
+        .type = RIG_STREAM_TYPE_AUDIO_TX,
+        .formats = RIG_STREAM_FORMAT_PCM_F32,
+        .sample_rates = { 48000 },
+        .channels = { 1 },
+        .max_streams = 1,
+        .caps_flags = RIG_STREAM_CAP_BURST_PTT
+    };
+    TEST_ASSERT(stream_set_session_caps(rig, &caps, 1) == RIG_OK);
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 12000;
+    cfg->channels = 1;
+    cfg->buffer_bytes = 512;
+    struct resampled_burst_watch watch = {0};
+    TEST_ASSERT(rig_stream_open(rig, cfg, &watch.stream) == RIG_OK);
+    rig_stream_config_free(cfg);
+    pthread_mutex_init(&watch.lock, NULL);
+    TEST_ASSERT(rig_set_ptt_callback(rig, record_burst_release, &watch) == RIG_OK);
+
+    struct rig_stream_write_info info = { 0 };
+    info.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
+    int16_t input[600] = { 0 };
+    for (int i = 0; i < 2; i++)
+    {
+        size_t written = 0;
+        TEST_ASSERT(rig_stream_write(rig, watch.stream, input, sizeof(input),
+                                     &written, 3000, &info) == RIG_OK);
+        TEST_ASSERT(written == sizeof(input));
+    }
+
+    int releases = 0;
+    for (int i = 0; i < 3000 && releases < 2; i++)
+    {
+        hl_usleep(1000);
+        pthread_mutex_lock(&watch.lock);
+        releases = watch.releases;
+        pthread_mutex_unlock(&watch.lock);
+    }
+
+    rig_stream_close(rig, watch.stream);
+    rig_set_ptt_callback(rig, NULL, NULL);
+    TEST_CHECK(releases == 2);
+    TEST_CHECK(watch.index[0] == 2400);
+    TEST_CHECK(watch.index[1] == 4800);
+    pthread_mutex_destroy(&watch.lock);
+    close_dummy(rig);
+}
+
 /* The stream_resample_quality conf token is honored at pipeline creation:
  * a resampled open succeeds at every advertised quality level. */
 void test_resample_quality_open(void)
@@ -3925,6 +4013,7 @@ TEST_LIST =
     { "codec_tx_drain_does_not_hang_with_eob", test_codec_tx_drain_does_not_hang_with_eob },
     { "tx_drain_deadline_includes_ring_wait", test_tx_drain_deadline_includes_ring_wait },
 #ifdef HAVE_SAMPLERATE
+    { "resampled_bursts_release_after_playout", test_resampled_bursts_release_after_playout },
     { "resample_quality_open",        test_resample_quality_open },
     { "audio_rx_tone_resampled",      test_audio_rx_tone_resampled },
 #endif

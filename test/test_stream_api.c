@@ -4419,42 +4419,62 @@ static void test_partial_pcm_write_preserves_eob_on_retry(void)
 
 
 #ifdef HAVE_SAMPLERATE
-static void test_resampled_tx_eob_advances_on_drain(void)
+static void test_resampled_tx_eob_waits_for_filter_tail(void)
 {
     struct rig_caps caps;
     RIG *rig = setup_tx_conv_rig(0, &caps);
     TEST_ASSERT(rig != NULL);
 
-    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 32768);
-    TEST_ASSERT(tx != NULL);
-    TEST_ASSERT(tx->conv != NULL);
+    rig_stream_t *tx = open_test_tx(rig, RIG_STREAM_FORMAT_PCM_S16, 12000, 256);
+    TEST_ASSERT(tx != NULL && (tx->conversions & RIG_STREAM_CONV_RATE));
 
-    int16_t input[1200];
-    memset(input, 0, sizeof(input));
-    write_pcm_segment(rig, tx, input, sizeof(input) / sizeof(*input));
-
-    uint64_t before_drain = tx->ringbuf.write_total / (uint64_t)tx->frame_bytes;
-    TEST_CHECK(before_drain < 4800);
-
+    int16_t input[2 * STREAM_CONV_CHUNK_FRAMES] = { 0 }, out[128];
     size_t written = 0;
-    struct rig_stream_write_info info;
-    memset(&info, 0, sizeof(info));
+    struct rig_stream_write_info info = { 0 };
     info.flags = RIG_STREAM_TIME_FLAG_EOB;
-    TEST_CHECK(rig_stream_write(rig, tx, input, 0, &written, 0, &info) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, tx, input, sizeof(input), &written, 0, &info) == RIG_OK);
+    TEST_ASSERT(written > 0 && written < sizeof(input));
+    size_t prefix = written;
+    unsigned char *suffix = (unsigned char *)input + prefix;
+    uint64_t expected_frames = 4 * (prefix / sizeof(*input));
+    TEST_CHECK(rig_stream_write(rig, tx, suffix, sizeof(input) - prefix,
+                                &written, 0, NULL) == -RIG_ETIMEOUT);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(rig_stream_write(rig, tx, suffix, 1, &written, 0, NULL) == -RIG_EINVAL);
+    TEST_CHECK(written == 0);
 
-    /* Drain flushes the resampler tail into the ring and must advance EOB to
-     * the true end of the 4800-frame output segment. */
-    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
-    uint64_t total_out_frames = tx->ringbuf.write_total / (uint64_t)tx->frame_bytes;
-    TEST_CHECK(total_out_frames == 4800);
+    info.flags = RIG_STREAM_TIME_FLAG_SOB;
+    TEST_ASSERT(rig_stream_write(rig, tx, input, 0, &written, 0, &info) == RIG_OK);
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(input), &written, 0, NULL) == -RIG_ETIMEOUT);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(stream_drain_passive(rig, tx, 0) == -RIG_ETIMEOUT);
 
     struct rig_stream_tx_target target;
-    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 1);
-    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB);
-    TEST_CHECK(target.sample_index == total_out_frames);
-    TEST_MSG("EOB landed at %llu, expected %llu",
-             (unsigned long long)target.sample_index,
-             (unsigned long long)total_out_frames);
+    TEST_CHECK(rig_stream_pop_tx_target(tx, UINT64_MAX, &target) == 0);
+    size_t bytes = 0;
+    size_t received;
+
+    while ((received = stream_ringbuf_read(&tx->ringbuf, out, sizeof(out), 0)) > 0)
+    {
+        bytes += received;
+    }
+
+    TEST_ASSERT(bytes == expected_frames * sizeof(int16_t));
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, expected_frames, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_EOB && target.sample_index == expected_frames);
+    TEST_ASSERT(rig_stream_pop_tx_target(tx, expected_frames, &target) == 1);
+    TEST_CHECK(target.flags == RIG_STREAM_TIME_FLAG_SOB && target.sample_index == expected_frames);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+
+    info.flags = RIG_STREAM_TIME_FLAG_EOB;
+    TEST_ASSERT(rig_stream_write(rig, tx, input, prefix, &written, 0, &info) == RIG_OK);
+    TEST_ASSERT(written == prefix);
+    TEST_ASSERT(stream_ringbuf_available(&tx->ringbuf) > 0);
+    stream_ringbuf_reset(&tx->ringbuf);
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == RIG_OK);
+    TEST_CHECK(rig_stream_write(rig, tx, input, sizeof(*input), &written, 0, NULL) == RIG_OK);
+    TEST_CHECK(written == sizeof(*input));
 
     rig_stream_close(rig, tx);
     teardown_rig(rig);
@@ -4546,7 +4566,7 @@ TEST_LIST =
     { "tx_conv_drain_full_ring_no_overwrite", test_tx_conv_drain_full_ring_no_overwrite },
     { "tx_conv_drain_backend_timeout_retry", test_tx_conv_drain_backend_timeout_retry },
     { "tx_conv_drain_close_and_failed", test_tx_conv_drain_close_and_failed },
-    { "resampled_tx_eob_advances_on_drain", test_resampled_tx_eob_advances_on_drain },
+    { "resampled_tx_eob_waits_for_filter_tail", test_resampled_tx_eob_waits_for_filter_tail },
 #endif
     { NULL, NULL }
 };

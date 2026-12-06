@@ -145,6 +145,11 @@ void stream_push_tx_target_locked(struct rig_stream *stream,
         stream->tx_target_count++;
     }
 
+    if (stream->ringbuf.refill && stream->unbound_tx_targets < stream->tx_target_count)
+    {
+        stream->unbound_tx_targets++;
+    }
+
     pthread_cond_signal(&stream->ringbuf.data_available);
 }
 
@@ -166,7 +171,7 @@ int rig_stream_pop_tx_target(struct rig_stream *stream, uint64_t up_to_index,
 int stream_pop_tx_target_locked(struct rig_stream *stream, uint64_t up_to_index,
                                 struct rig_stream_tx_target *target)
 {
-    if (stream->tx_target_count == 0)
+    if (stream->tx_target_count == stream->unbound_tx_targets)
     {
         return 0;
     }

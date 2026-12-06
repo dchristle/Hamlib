@@ -411,6 +411,7 @@ size_t stream_ringbuf_consume_locked(struct rig_stream_ringbuf *rb,
 
     rb->read_pos = (rb->read_pos + len) & (rb->capacity - 1);
     rb->count -= len;
+    if (len && rb->refill) { rb->refill(rb->refill_ctx, 0); }
 
     return len;
 }
@@ -467,5 +468,6 @@ void stream_ringbuf_reset(struct rig_stream_ringbuf *rb)
     rb->read_pos = 0;
     rb->write_pos = 0;
     rb->count = 0;
+    if (rb->refill) { rb->refill(rb->refill_ctx, 1); }
     pthread_mutex_unlock(&rb->lock);
 }

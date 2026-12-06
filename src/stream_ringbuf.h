@@ -50,6 +50,10 @@ struct rig_stream_ringbuf
     int failed;                     /* 1 = source died; read reports -RIG_EIO
                                        rather than the -RIG_ENAVAIL of a
                                        deliberate close */
+    /* A sealed TX converter replenishes the ring as the consumer makes room.
+     * Reset discards its remaining output. Both operations hold lock. */
+    void (*refill)(void *ctx, int discard);
+    void *refill_ctx;
     int use_monotonic;              /* 1 if condvar uses CLOCK_MONOTONIC */
     HAMLIB_ATOMIC int overrun_count;
     HAMLIB_ATOMIC int underrun_count;
