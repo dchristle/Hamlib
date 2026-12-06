@@ -16,7 +16,7 @@
     .status =         RIG_STATUS_BETA,
     .rig_type =       RIG_TYPE_TRANSCEIVER,
     /* Both slices are addressable without switching VFOs. */
-    .targetable_vfo = RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE,
+    .targetable_vfo = RIG_TARGETABLE_FREQ | RIG_TARGETABLE_MODE | RIG_TARGETABLE_ANT,
     .ptt_type =       RIG_PTT_RIG,
     .port_type =      RIG_PORT_NETWORK,
     .write_delay = 0,

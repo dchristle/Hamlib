@@ -43,7 +43,9 @@
 
 static void forget_slice(struct smartsdr_priv_data *priv, int slice)
 {
+    uint64_t next = priv->slices[slice].incarnation + 1;
     memset(&priv->slices[slice], 0, sizeof(priv->slices[slice]));
+    priv->slices[slice].incarnation = next;
     if (priv->split_created_slice == slice)
     {
         priv->split_created_slice = -1;
@@ -239,7 +241,7 @@ int smartsdr_tx_slice(const struct smartsdr_priv_data *priv)
 }
 
 
-static int smartsdr_effective_tx_slice(const struct smartsdr_priv_data *priv)
+int smartsdr_effective_tx_slice(const struct smartsdr_priv_data *priv)
 {
     int own = smartsdr_own_split_slice(priv);
     return own >= 0 ? own : smartsdr_tx_slice(priv);
@@ -384,8 +386,14 @@ int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
 }
 
 
-/* Transmitting counts for this rig when the transmitter is on its own slice,
- * or on the transmit slice of a split it set up. */
+int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv)
+{
+    int split = smartsdr_own_split_slice(priv);
+    return split >= 0 ? split : priv->slicenum;
+}
+
+
+/* Transmitting counts for this rig when its own or selected split slice holds TX. */
 int smartsdr_slice_ptt(const struct smartsdr_priv_data *priv)
 {
     int split_slice = smartsdr_own_split_slice(priv);
@@ -512,7 +520,7 @@ static int create_split_slice(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[128];
-    char ant[sizeof(priv->props[0].sval)];
+    char ant[sizeof(priv->slices[0].rxant.sval)];
     char mode[sizeof(priv->props[0].sval)];
     freq_t freq;
     int created;
@@ -521,8 +529,8 @@ static int create_split_slice(RIG *rig)
     smartsdr_state_lock(priv);
     created = priv->split_created_slice;
     freq = smartsdr_slice_freq(priv);
-    snprintf(ant, sizeof(ant), "%s", priv->props[SMARTSDR_P_RXANT].seen
-             ? priv->props[SMARTSDR_P_RXANT].sval : "ANT1");
+    snprintf(ant, sizeof(ant), "%s", priv->slices[priv->slicenum].rxant.seen
+             ? priv->slices[priv->slicenum].rxant.sval : "ANT1");
     snprintf(mode, sizeof(mode), "%s", priv->props[SMARTSDR_P_MODE].seen
              ? priv->props[SMARTSDR_P_MODE].sval : "USB");
     smartsdr_state_unlock(priv);

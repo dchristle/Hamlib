@@ -53,6 +53,10 @@ extern int smartsdr_transaction_resp(RIG *rig, char *cmd_buf,
 /* The Hamlib error for a command the radio refused: always a soft one. */
 extern int smartsdr_status_to_rig_err(uint32_t status);
 
+/* Apply an accepted write on the reader thread in wire order with status. */
+extern int smartsdr_transaction_on_success(RIG *rig, char *cmd,
+        void (*on_success)(void *), void *arg);
+
 /* Send a command whose response text is of no interest. */
 extern int smartsdr_transaction(RIG *rig, char *buf);
 

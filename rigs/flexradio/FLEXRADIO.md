@@ -131,10 +131,14 @@ Levels map onto the radio's slice and transmit objects:
 Functions: `MUTE`, `SQL`, `NR`, `NB`, `ANL` (wideband blanker), `ANF`, `APF`,
 `LOCK`, `RIT`, `XIT`, `DIVERSITY`, `VOX`, `COMP`, `FBKIN`, `MON`, `TUNER`.
 
-Antennas map `RIG_ANT_1..6` to `ANT1`, `ANT2`, `RX_A`, `XVTA`, `RX_B`, `XVTB`. `set_ant` moves
-the receive antenna always and the transmit antenna only when the radio lists
-the port in `tx_ant_list`, so a receive-only port can never become the
-transmit antenna.
+Antennas map `RIG_ANT_1..6` to `ANT1`, `ANT2`, `RX_A`, `XVTA`, `RX_B`, `XVTB`.
+Use `rig_set_ant` with `RIG_VFO_RX`, `RIG_VFO_CURR`, or `RIG_VFO_MAIN` to set
+the bound slice's receive antenna. Sub selects the receive antenna of an existing
+split slice. Only `RIG_VFO_TX` sets the transmit antenna, on the slice this rig
+would key. Valid TX ports are ANT1, ANT2, XVTA and XVTB when the radio lists
+them for that slice. An unavailable list or port causes the call to fail.
+`rig_get_ant` returns the receive and transmit ports separately. Its current
+antenna result follows the requested direction.
 
 **Streaming:** DAX audio RX/TX and DAX-IQ RX/TX, as VITA-49 over UDP. See §6.
 
