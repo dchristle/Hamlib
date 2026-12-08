@@ -662,6 +662,153 @@ void test_split_recreates_removed_slice_after_foreign_reuse(void)
 }
 
 
+void test_split_create_preserves_txant_and_restores_main_active(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    vfo_t vfo = RIG_VFO_NONE;
+    freq_t freq = 0;
+    ant_t curr = RIG_ANT_NONE, tx = RIG_ANT_NONE, rx = RIG_ANT_NONE;
+    value_t opt = {0};
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "rxant=RX_A txant=ANT2 ant_list=ANT1,ANT2,RX_A,XVTA,XVTB "
+           "tx_ant_list=ANT1,ANT2,XVTA,XVTB");
+    smartsdr_mock_reply(&m, "slice create", "1");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice create freq=14.074000 ant=RX_A mode=DIGU"));
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 1 txant=ANT2",
+                                        "slice set 1 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 1 tx=1",
+                                        "slice set 0 active=1"));
+
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14073000.0) == RIG_OK);
+    TEST_CHECK(rig_get_vfo(rig, &vfo) == RIG_OK);
+    TEST_CHECK(vfo == RIG_VFO_MAIN);
+    TEST_MSG("split creation must keep active VFO on Main, got %s",
+             rig_strvfo(vfo));
+
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+    TEST_CHECK(freq == 14074000.0);
+    TEST_MSG("RIG_VFO_CURR freq drifted to %.0f", freq);
+
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
+                           &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(curr == RIG_ANT_3 && rx == RIG_ANT_3 && tx == RIG_ANT_2);
+    TEST_MSG("antennas curr/rx/tx=%d/%d/%d, expected RX_A/RX_A/ANT2",
+             curr, rx, tx);
+
+    close_on_mock(rig, &m);
+}
+
+
+void test_split_create_skips_txant_when_bound_txant_unknown(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 rxant=RX_A");
+    smartsdr_mock_reply(&m, "slice create", "1");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "txant="));
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 1 tx=1",
+                                        "slice set 0 active=1"));
+
+    close_on_mock(rig, &m);
+}
+
+
+void test_split_create_rolls_back_on_txant_or_active_refusal(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    split_t split = RIG_SPLIT_ON;
+    vfo_t tx_vfo = RIG_VFO_SUB;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2");
+    rig = open_on_mock(&m);
+
+    smartsdr_mock_reply(&m, "slice create", "1");
+    smartsdr_mock_fail(&m, "slice set 1 txant=ANT2", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) != RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_fail(&m, "slice set 0 active=1", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) != RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 txant=ANT2"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 0 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 2"));
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+
+    close_on_mock(rig, &m);
+}
+
+
+void test_split_reuse_leaves_existing_slice_txant_and_active_alone(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    ant_t curr = RIG_ANT_NONE, tx = RIG_ANT_NONE, rx = RIG_ANT_NONE;
+    value_t opt = {0};
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=0 active=1 "
+           "rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2");
+    smartsdr_mock_push_status(&m, "slice 1 in_use=1 RF_frequency=14.200000 "
+                              "client_handle=0x" SMARTSDR_MOCK_HANDLE " mode=USB "
+                              "tx=1 active=0 rxant=ANT1 txant=XVTA "
+                              "tx_ant_list=ANT1,XVTA");
+
+    rig = open_on_mock(&m);
+    wait_for_slice_frequency(rig, 1, 14200000);
+    smartsdr_mock_forget(&m);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "txant="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "active="));
+
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
+                           &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(rx == RIG_ANT_3 && tx == RIG_ANT_4);
+
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "split_mode_sends_the_width_after_the_mode", test_split_mode_sends_the_width_after_the_mode },
@@ -682,5 +829,9 @@ TEST_LIST =
     { "reopen_discards_previous_split_selection", test_reopen_discards_previous_split_selection },
     { "failed_split_assignment_releases_slice_and_can_retry", test_failed_split_assignment_releases_slice_and_can_retry },
     { "split_recreates_removed_slice_after_foreign_reuse", test_split_recreates_removed_slice_after_foreign_reuse },
+    { "split_create_preserves_txant_and_restores_main_active", test_split_create_preserves_txant_and_restores_main_active },
+    { "split_create_skips_txant_when_bound_txant_unknown", test_split_create_skips_txant_when_bound_txant_unknown },
+    { "split_create_rolls_back_on_txant_or_active_refusal", test_split_create_rolls_back_on_txant_or_active_refusal },
+    { "split_reuse_leaves_existing_slice_txant_and_active_alone", test_split_reuse_leaves_existing_slice_txant_and_active_alone },
     { NULL, NULL }
 };

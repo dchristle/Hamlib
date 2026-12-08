@@ -516,21 +516,92 @@ static int remove_owned_slice(RIG *rig, int *owned)
 }
 
 
+struct split_txant_assignment
+{
+    struct smartsdr_priv_data *priv;
+    int slice;
+    uint64_t incarnation;
+    const char *name;
+    int applied;
+};
+
+static void accept_split_txant(void *arg)
+{
+    struct split_txant_assignment *set = arg;
+    struct smartsdr_slice_info *info = &set->priv->slices[set->slice];
+
+    smartsdr_state_lock(set->priv);
+    if (set->priv->split_created_slice == set->slice
+            && info->incarnation == set->incarnation
+            && !set->priv->session_lost)
+    {
+        snprintf(info->txant.sval, sizeof(info->txant.sval), "%s", set->name);
+        info->txant.stamp_ms = smartsdr_now_ms();
+        info->txant.seen = 1;
+        set->applied = 1;
+    }
+    smartsdr_state_unlock(set->priv);
+}
+
+
+struct split_active_assignment
+{
+    struct smartsdr_priv_data *priv;
+    int created;
+    uint64_t created_incarnation;
+    int main_slice;
+    uint64_t main_incarnation;
+    int applied;
+};
+
+static void accept_split_active(void *arg)
+{
+    struct split_active_assignment *set = arg;
+
+    smartsdr_state_lock(set->priv);
+    if (set->priv->split_created_slice == set->created
+            && set->priv->slices[set->created].incarnation == set->created_incarnation
+            && set->priv->slices[set->main_slice].incarnation == set->main_incarnation
+            && !set->priv->session_lost)
+    {
+        set->priv->slices[set->created].active = 0;
+        set->priv->slices[set->main_slice].active = 1;
+        set->applied = 1;
+    }
+    smartsdr_state_unlock(set->priv);
+}
+
+
 static int create_split_slice(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[128];
     char ant[sizeof(priv->slices[0].rxant.sval)];
+    char txant[sizeof(priv->slices[0].txant.sval)] = "";
     char mode[sizeof(priv->props[0].sval)];
     freq_t freq;
-    int created;
+    int created, main_slice;
+    int have_txant = 0, newly_created = 0;
+    uint64_t created_incarnation = 0, main_incarnation;
     int retval;
 
     smartsdr_state_lock(priv);
     created = priv->split_created_slice;
+    main_slice = priv->slicenum;
+    main_incarnation = priv->slices[main_slice].incarnation;
+    if (created >= 0)
+    {
+        created_incarnation = priv->slices[created].incarnation;
+    }
     freq = smartsdr_slice_freq(priv);
-    snprintf(ant, sizeof(ant), "%s", priv->slices[priv->slicenum].rxant.seen
-             ? priv->slices[priv->slicenum].rxant.sval : "ANT1");
+    snprintf(ant, sizeof(ant), "%s", priv->slices[main_slice].rxant.seen
+             ? priv->slices[main_slice].rxant.sval : "ANT1");
+    if (smartsdr_value_valid(priv, &priv->slices[main_slice].txant)
+            && priv->slices[main_slice].txant.sval[0] != '\0')
+    {
+        snprintf(txant, sizeof(txant), "%s", priv->slices[main_slice].txant.sval);
+        have_txant = 1;
+    }
     snprintf(mode, sizeof(mode), "%s", priv->props[SMARTSDR_P_MODE].seen
              ? priv->props[SMARTSDR_P_MODE].sval : "USB");
     smartsdr_state_unlock(priv);
@@ -548,30 +619,81 @@ static int create_split_slice(RIG *rig)
         priv->slices[created].in_use = 1;
         priv->slices[created].client_handle = priv->client_handle;
         priv->slices[created].freq_hz = (double)freq;
+        created_incarnation = priv->slices[created].incarnation;
         smartsdr_state_unlock(priv);
+        newly_created = 1;
+    }
+
+    if (newly_created && have_txant)
+    {
+        struct split_txant_assignment txant_set = {
+            priv, created, created_incarnation, txant, 0
+        };
+
+        if (smartsdr_prop_build_set_cmd(SMARTSDR_P_TXANT, created, txant,
+                                        cmd, sizeof(cmd)) < 0)
+        {
+            (void)remove_owned_slice(rig, &priv->split_created_slice);
+            return -RIG_EINVAL;
+        }
+
+        retval = smartsdr_transaction_on_success(rig, cmd,
+                                                 accept_split_txant, &txant_set);
+        if (retval == RIG_OK && !txant_set.applied)
+        {
+            retval = -RIG_ENAVAIL;
+        }
+        if (retval != RIG_OK)
+        {
+            (void)remove_owned_slice(rig, &priv->split_created_slice);
+            return retval;
+        }
     }
 
     snprintf(cmd, sizeof(cmd), "slice set %d tx=1", created);
     retval = smartsdr_transaction_resp(rig, cmd, NULL, 0);
-
-    if (retval == RIG_OK)
+    if (retval != RIG_OK)
     {
-        smartsdr_state_lock(priv);
-        if (priv->split_created_slice == created)
-        {
-            note_tx_slice(priv, created);
-            priv->split_tx_slice = created;
-        }
-        else
+        (void)remove_owned_slice(rig, &priv->split_created_slice);
+        return retval;
+    }
+
+    /* Creating a slice on SmartSDR makes it the active slice. Enabling split
+     * must leave the bound receiver as the active VFO so get_vfo() stays on
+     * Main and clients polling RIG_VFO_CURR keep reading the receive slice. */
+    {
+        struct split_active_assignment active_set = {
+            priv, created, created_incarnation, main_slice, main_incarnation, 0
+        };
+
+        snprintf(cmd, sizeof(cmd), "slice set %d active=1", main_slice);
+        retval = smartsdr_transaction_on_success(rig, cmd,
+                                                 accept_split_active, &active_set);
+        if (retval == RIG_OK && !active_set.applied)
         {
             retval = -RIG_ENAVAIL;
         }
-        smartsdr_state_unlock(priv);
+        if (retval != RIG_OK)
+        {
+            snprintf(cmd, sizeof(cmd), "slice set %d tx=1", main_slice);
+            (void)smartsdr_transaction_resp(rig, cmd, NULL, 0);
+            (void)remove_owned_slice(rig, &priv->split_created_slice);
+            return retval;
+        }
+    }
+
+    smartsdr_state_lock(priv);
+    if (priv->split_created_slice == created
+            && priv->slices[created].incarnation == created_incarnation)
+    {
+        note_tx_slice(priv, created);
+        priv->split_tx_slice = created;
     }
     else
     {
-        (void)remove_owned_slice(rig, &priv->split_created_slice);
+        retval = -RIG_ENAVAIL;
     }
+    smartsdr_state_unlock(priv);
 
     return retval;
 }
