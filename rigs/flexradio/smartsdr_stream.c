@@ -26,6 +26,7 @@
 #  include "config.h"
 #endif
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -505,6 +506,127 @@ static void smartsdr_register_udp_port(RIG *rig,
 }
 
 
+struct pan_center_assignment
+{
+    struct smartsdr_priv_data *priv;
+    uint32_t pan_id;
+    uint64_t session_gen;
+    double center_hz;
+};
+
+static void accept_pan_center(void *arg)
+{
+    struct pan_center_assignment *set = arg;
+
+    smartsdr_state_lock(set->priv);
+    if (!set->priv->session_lost
+            && set->priv->session_gen == set->session_gen
+            && set->priv->iq_pan_id == set->pan_id)
+    {
+        set->priv->pan_center_hz = set->center_hz;
+    }
+    smartsdr_state_unlock(set->priv);
+}
+
+
+/* DAX-IQ is referenced to the panadapter centre, and the radio only auto-pans
+ * when the slice leaves the pan's full view (often 200 kHz). When the slice
+ * falls outside the usable portion of an open IQ stream, re-centre the pan on
+ * the slice. Caller holds stream_session_mutex. */
+static void smartsdr_recenter_pan_on_slice(RIG *rig,
+                                           struct smartsdr_priv_data *priv,
+                                           double slice_hz)
+{
+    uint32_t pan_id;
+    uint64_t session_gen;
+    int sample_rate;
+    double center_hz;
+    double reach_hz;
+    char cmd[128];
+    struct pan_center_assignment set;
+    int rc;
+
+    if (slice_hz <= 0.0)
+    {
+        return;
+    }
+
+    smartsdr_state_lock(priv);
+    if (priv->session_lost || priv->iq_pan_id == 0U || priv->iq_sample_rate <= 0)
+    {
+        smartsdr_state_unlock(priv);
+        return;
+    }
+    pan_id = priv->iq_pan_id;
+    sample_rate = priv->iq_sample_rate;
+    session_gen = priv->iq_session_gen;
+    center_hz = priv->pan_center_hz;
+    smartsdr_state_unlock(priv);
+
+    if (center_hz <= 0.0)
+    {
+        (void)smartsdr_sync_display_slice_status(rig);
+
+        smartsdr_state_lock(priv);
+        if (priv->session_lost || priv->iq_pan_id != pan_id
+                || priv->session_gen != session_gen)
+        {
+            smartsdr_state_unlock(priv);
+            return;
+        }
+        center_hz = priv->pan_center_hz;
+        smartsdr_state_unlock(priv);
+    }
+
+    if (center_hz <= 0.0)
+    {
+        return;
+    }
+
+    reach_hz = SMARTSDR_IQ_USABLE_HALF_SPAN * (double)sample_rate
+               - SMARTSDR_IQ_PASSBAND_RESERVE_HZ;
+    if (reach_hz < 0.0)
+    {
+        reach_hz = 0.0;
+    }
+
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: slice=%.0f centre=%.0f reach=%.0f\n",
+              __func__, slice_hz, center_hz, reach_hz);
+
+    if (fabs(slice_hz - center_hz) <= reach_hz)
+    {
+        return;
+    }
+
+    snprintf(cmd, sizeof(cmd), "display pan set 0x%x center=%.6f",
+             (unsigned)pan_id, slice_hz / 1e6);
+    set.priv = priv;
+    set.pan_id = pan_id;
+    set.session_gen = session_gen;
+    set.center_hz = slice_hz;
+    rc = smartsdr_transaction_on_success(rig, cmd, accept_pan_center, &set);
+
+    if (rc != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: radio refused \"%s\": %s\n",
+                  __func__, cmd, rigerror(rc));
+    }
+}
+
+
+void smartsdr_iq_follow_freq(RIG *rig, double freq_hz)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+
+    pthread_mutex_lock(&priv->stream_session_mutex);
+    if (!priv->session_lost)
+    {
+        smartsdr_recenter_pan_on_slice(rig, priv, freq_hz);
+    }
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+}
+
+
 /* Find or create the panadapter that the DAXIQ RX stream binds to, and record
  * its ID and ownership in ss. Returns RIG_OK or a negative error code. */
 static int smartsdr_setup_panadapter(RIG *rig,
@@ -593,6 +715,9 @@ static int smartsdr_setup_panadapter(RIG *rig,
             }
 
             ss->pan_created_by_us = 1;
+            smartsdr_state_lock(priv);
+            priv->pan_center_hz = center_mhz * 1e6;
+            smartsdr_state_unlock(priv);
         }
     }
 
@@ -1012,6 +1137,28 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 
     priv->pan_waterfall_bind_pan_id = 0U;
     stream->backend_priv = ss;
+
+    if (is_iq && is_rx && ss->pan_id != 0U)
+    {
+        double slice_hz;
+
+        smartsdr_state_lock(priv);
+        priv->iq_pan_id = ss->pan_id;
+        priv->iq_sample_rate = stream->backend_config.sample_rate;
+        priv->iq_session_gen = ss->session_gen;
+        slice_hz = (double)smartsdr_slice_freq(priv);
+        smartsdr_state_unlock(priv);
+
+        smartsdr_recenter_pan_on_slice(rig, priv, slice_hz);
+
+        smartsdr_state_lock(priv);
+        if (priv->pan_center_hz > 0.0)
+        {
+            stream->center_freq = (freq_t)priv->pan_center_hz;
+        }
+        smartsdr_state_unlock(priv);
+    }
+
     return RIG_OK;
 }
 
@@ -1043,6 +1190,19 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
               __func__, ss->vita_stream_id);
 
     ss->running = 0;
+
+    if (stream_type_is_iq(stream->type) && stream_type_is_rx(stream->type))
+    {
+        smartsdr_state_lock(priv);
+        if (priv->iq_pan_id == ss->pan_id
+                && priv->iq_session_gen == ss->session_gen)
+        {
+            priv->iq_pan_id = 0U;
+            priv->iq_sample_rate = 0;
+            priv->iq_session_gen = 0;
+        }
+        smartsdr_state_unlock(priv);
+    }
 
     if (stream_type_is_rx(stream->type))
     {

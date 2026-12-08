@@ -1530,6 +1530,98 @@ void test_resampled_rx_anchors_scale_once(void)
 #endif
 
 
+void test_iq_open_and_retune_recenter_existing_pan(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.077000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "pan=0x40000000 rxant=ANT1 txant=ANT1 "
+           "tx_ant_list=ANT1,ANT2");
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_push_status(&m, "display pan 0x40000000 center=14.100000 "
+                              "bandwidth=0.200000");
+    smartsdr_mock_forget(&m);
+
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 48000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.077000"));
+    TEST_CHECK(iq->center_freq == 14077000.0);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14085000.0) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000000 center="));
+
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7074000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=7.074000"));
+
+    smartsdr_mock_reply(&m, "slice create", "1");
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 7200000.0) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000000 center="));
+
+    rig_stream_close(rig, iq);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 21074000.0) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000000 center="));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+void test_iq_created_pan_recenters_on_retune_and_handles_refusal(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "pan=0x0 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2");
+    smartsdr_mock_reply(&m, "display pan c", "0x40000002");
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 48000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000002 center="));
+    TEST_CHECK(iq->center_freq == 14074000.0);
+
+    smartsdr_mock_fail(&m, "display pan set 0x40000002 center=", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14095000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000002 center=14.095000"));
+
+    /* A refused recenter must keep the old pan centre so a nearby follow-up
+     * tune still knows the slice is outside reach and retries. */
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14096000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000002 center=14.096000"));
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "iq_samples_are_little_endian_and_normalised", test_iq_samples_are_little_endian_and_normalised },
@@ -1552,6 +1644,8 @@ TEST_LIST =
     { "a_mono_request_maps_channels",       test_a_mono_request_maps_channels },
     { "streams_can_be_cycled_from_two_threads", test_streams_can_be_cycled_from_two_threads },
     { "hardware_time_names_its_source",     test_hardware_time_names_its_source },
+    { "iq_open_and_retune_recenter_existing_pan", test_iq_open_and_retune_recenter_existing_pan },
+    { "iq_created_pan_recenters_on_retune_and_handles_refusal", test_iq_created_pan_recenters_on_retune_and_handles_refusal },
 #ifdef HAVE_SAMPLERATE
     { "resampled_rx_anchors_scale_once",    test_resampled_rx_anchors_scale_once },
 #endif
