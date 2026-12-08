@@ -232,6 +232,9 @@ struct smartsdr_priv_data
     int split_slice_override;           /* config: use this slice, -1 = tx=1 slice */
     char info[160];                     /* model, serial and firmware, for get_info */
     double pan_center_hz;               /* DAX-IQ is referenced to this, not the slice */
+    uint32_t iq_pan_id;                 /* pan the open IQ RX stream binds to, 0 = none */
+    int iq_sample_rate;                 /* sample rate of that IQ RX stream */
+    uint64_t iq_session_gen;            /* session generation that bound iq_pan_id */
     /* Set once when the radio stops answering; the stream threads poll it so
      * a reader gets an error instead of waiting forever. */
     HAMLIB_ATOMIC int session_lost;

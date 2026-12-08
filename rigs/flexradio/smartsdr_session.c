@@ -398,6 +398,10 @@ int smartsdr_control_start(RIG *rig)
     priv->split_tx_slice = -1;
     priv->opened_slice = -1;
     priv->client_handle = 0;
+    priv->pan_center_hz = 0.0;
+    priv->iq_pan_id = 0U;
+    priv->iq_sample_rate = 0;
+    priv->iq_session_gen = 0;
     priv->props[SMARTSDR_P_TX].seen = 0;
     smartsdr_state_unlock(priv);
 
@@ -1163,7 +1167,8 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
 
     /* DAX-IQ is referenced to the panadapter centre rather than the slice
      * frequency; they differ whenever the slice is not centred in its pan. */
-    if (priv->slice_pan_id != 0U && (uint32_t)pan_ul == priv->slice_pan_id)
+    if ((priv->slice_pan_id != 0U && (uint32_t)pan_ul == priv->slice_pan_id)
+            || (priv->iq_pan_id != 0U && (uint32_t)pan_ul == priv->iq_pan_id))
     {
         const char *c = strstr(sub, " center=");
 

@@ -39,6 +39,7 @@
 #include "smartsdr_rig.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
+#include "smartsdr_stream.h"
 
 
 int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
@@ -76,6 +77,8 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     smartsdr_state_lock(priv);
     smartsdr_slice_set_freq(priv, freq);
     smartsdr_state_unlock(priv);
+
+    smartsdr_iq_follow_freq(rig, (double)freq);
 
     RETURNFUNC(RIG_OK);
 }

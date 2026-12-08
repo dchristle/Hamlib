@@ -52,6 +52,11 @@
  * before sending silence instead. Only a real stall should get this far. */
 #define SMARTSDR_TX_FRAME_WAIT_MS  100
 
+/* Usable DAX-IQ half-span (~42% of sample rate before anti-alias roll-off)
+ * less sideband headroom, used to decide when to re-centre an IQ panadapter. */
+#define SMARTSDR_IQ_USABLE_HALF_SPAN    0.42
+#define SMARTSDR_IQ_PASSBAND_RESERVE_HZ 6000.0
+
 
 /* Send the 1-byte UDP datagram that makes the radio (and any NAT on the path)
  * learn our source address for this socket. */
@@ -73,5 +78,6 @@ extern int smartsdr_stream_open(RIG *rig, struct rig_stream *stream);
 extern int smartsdr_stream_close(RIG *rig, struct rig_stream *stream);
 extern int smartsdr_stream_hardware_time(RIG *rig, struct rig_stream *stream,
                                          struct rig_stream_time_anchor *now);
+extern void smartsdr_iq_follow_freq(RIG *rig, double freq_hz);
 
 #endif /* SMARTSDR_STREAM_H */

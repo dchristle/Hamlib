@@ -272,6 +272,9 @@ schedule individual samples in hardware.
 
 The radio references DAX-IQ to the **panadapter centre**, not the slice
 frequency — they differ whenever the slice is not centred in its panadapter.
+While an I/Q stream is open, the backend re-centres the bound panadapter on
+the slice when opening or retuning places the slice outside the stream's usable
+span (moving a shared panadapter if another client views the same one).
 
 ### Stream timestamps
 
