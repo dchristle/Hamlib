@@ -80,4 +80,9 @@ extern int smartsdr_stream_hardware_time(RIG *rig, struct rig_stream *stream,
                                          struct rig_stream_time_anchor *now);
 extern void smartsdr_iq_follow_freq(RIG *rig, double freq_hz);
 
+/* Apply an application-selected iq_center value (in Hz, or 0 to follow the
+ * slice). Updates the pan immediately when an IQ stream is open and returns
+ * any radio error without committing a rejected value. */
+extern int smartsdr_iq_apply_held_center(RIG *rig, double hz);
+
 #endif /* SMARTSDR_STREAM_H */

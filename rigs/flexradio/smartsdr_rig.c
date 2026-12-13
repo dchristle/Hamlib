@@ -66,6 +66,7 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     {
         int slicenum;
+        int autopan;
 
         smartsdr_state_lock(priv);
         if (!smartsdr_main_slice_bound(priv))
@@ -74,10 +75,11 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
             RETURNFUNC(-RIG_ENAVAIL);
         }
         slicenum = priv->slicenum;
+        autopan = !(priv->iq_pan_id != 0U && priv->iq_held_center_hz > 0.0);
         smartsdr_state_unlock(priv);
 
-        snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1", slicenum,
-                 freq / 1e6);
+        snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=%d", slicenum,
+                 freq / 1e6, autopan);
     }
     retval = smartsdr_transaction(rig, cmd);
 

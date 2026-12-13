@@ -27,12 +27,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
 #include "smartsdr_priv.h"
 #include "misc.h"
 #include "smartsdr_conf.h"
+#include "smartsdr_props.h"
+#include "smartsdr_stream.h"
 
 
 const struct confparams smartsdr_config_params[] =
@@ -112,6 +116,16 @@ const struct confparams smartsdr_config_params[] =
         "already holds that port -- a second client, or a test harness "
         "standing in for the radio.",
         "4991", RIG_CONF_NUMERIC, {.n = {1, 65535, 1}}
+    },
+    {
+        TOK_IQ_CENTER, "iq_center", "IQ stream centre",
+        "RF centre in Hz that the IQ panadapter is held at, so the centre can "
+        "be somewhere other than the dial. 0 (the default) centres it on the "
+        "slice. The centre stays where it is put however the slice moves, so "
+        "the application releases it (0) when the slice would leave the "
+        "stream. Takes effect at once on an open IQ stream and when one is "
+        "opened.",
+        "0", RIG_CONF_NUMERIC, {.n = {0, 3e11, 1}}
     },
     { RIG_CONF_END, NULL, }
 };
@@ -199,6 +213,46 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
     case TOK_AUTO_RECONNECT:
         priv->auto_reconnect = (uint8_t)(atoi(val) != 0);
         return RIG_OK;
+
+    case TOK_IQ_CENTER:
+    {
+        char *end = NULL;
+        double hz;
+
+        if (val == NULL)
+        {
+            return -RIG_EINVAL;
+        }
+
+        errno = 0;
+        hz = strtod(val, &end);
+
+        if (end == val)
+        {
+            return -RIG_EINVAL;
+        }
+
+        while (*end != '\0' && isspace((unsigned char)*end))
+        {
+            end++;
+        }
+
+        if (*end != '\0' || errno == ERANGE || !isfinite(hz)
+                || hz < 0.0 || (hz > 0.0 && hz < 1.0) || hz > 3e11)
+        {
+            rig_debug(RIG_DEBUG_ERR,
+                      "%s: iq_center must be 0 or 1..3e11 Hz, got \"%s\"\n",
+                      __func__, val);
+            return -RIG_EINVAL;
+        }
+
+        if (hz == 0.0)
+        {
+            hz = 0.0;
+        }
+
+        return smartsdr_iq_apply_held_center(rig, hz);
+    }
 
     case TOK_SPECTRUM:
         priv->spectrum_enabled = (uint8_t)(atoi(val) != 0);
@@ -322,6 +376,17 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
     case TOK_SPECTRUM:
         SNPRINTF(val, val_len, "%d", priv->spectrum_enabled ? 1 : 0);
         return RIG_OK;
+
+    case TOK_IQ_CENTER:
+    {
+        double hz;
+
+        smartsdr_state_lock(priv);
+        hz = priv->iq_held_center_hz;
+        smartsdr_state_unlock(priv);
+        SNPRINTF(val, val_len, "%.0f", hz);
+        return RIG_OK;
+    }
 
     case TOK_TX_AUDIO_SOURCE:
         SNPRINTF(val, val_len, "%s",

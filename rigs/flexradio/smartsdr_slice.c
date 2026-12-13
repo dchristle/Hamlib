@@ -39,6 +39,7 @@
 #include "smartsdr_rig.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
+#include "smartsdr_stream.h"
 
 
 static void forget_slice(struct smartsdr_priv_data *priv, int slice)
@@ -1343,8 +1344,17 @@ int smartsdr_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     {
         /* Exchange the two slices' frequencies. */
         freq_t theirs;
+        int main_slice;
+        int autopan;
 
         smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv))
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+        main_slice = priv->slicenum;
+        autopan = !(priv->iq_pan_id != 0U && priv->iq_held_center_hz > 0.0);
         theirs = (freq_t)priv->slices[slice].freq_hz;
         smartsdr_state_unlock(priv);
 
@@ -1361,16 +1371,20 @@ int smartsdr_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         priv->slices[slice].freq_hz = (double)mine;
         smartsdr_state_unlock(priv);
 
-        snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1",
-                 priv->slicenum, (double)theirs / 1e6);
+        snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=%d",
+                 main_slice, (double)theirs / 1e6, autopan);
         retval = smartsdr_transaction_resp(rig, cmd, NULL, 0);
 
         if (retval == RIG_OK)
         {
             smartsdr_state_lock(priv);
-            smartsdr_slice_set_freq(priv, theirs);
+            if (smartsdr_main_slice_bound(priv) && priv->slicenum == main_slice)
+            {
+                smartsdr_slice_set_freq(priv, theirs);
+            }
             smartsdr_state_unlock(priv);
             rig_set_cache_freq(rig, RIG_VFO_A, theirs);
+            smartsdr_iq_follow_freq(rig, (double)theirs);
         }
 
         RETURNFUNC(retval);

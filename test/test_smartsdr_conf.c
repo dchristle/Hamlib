@@ -51,6 +51,7 @@ static const char *const smartsdr_tokens[] =
     "tx_audio_source",
     "liveness_timeout",
     "vita_port",
+    "iq_center",
 };
 
 #define SMARTSDR_TOKEN_COUNT \
@@ -737,6 +738,7 @@ void test_settings_do_not_disturb_each_other(void)
         "ACC",      /* tx_audio_source */
         "45000",    /* liveness_timeout */
         "4993",     /* vita_port       */
+        "14080000", /* iq_center       */
     };
     RIG *rig = conf_rig();
     int i;
@@ -768,6 +770,53 @@ void test_settings_do_not_disturb_each_other(void)
 }
 
 
+static void test_iq_center_roundtrip_and_malformed_rejection(void)
+{
+    static const char *const bogus[] =
+    {
+        "", "   ", "abc", "14074000xyz", "NaN", "nan", "Inf", "+Inf",
+        "-Inf", "-1", "0.4", "0.99", "4e11", "300000000001", "1e400"
+    };
+    RIG *rig = conf_rig();
+    const struct confparams *cfp;
+    char got[64];
+    int i;
+
+    cfp = rig_confparam_lookup(rig, "iq_center");
+    TEST_CHECK(cfp != NULL && cfp->type == RIG_CONF_NUMERIC);
+    if (cfp != NULL)
+    {
+        TEST_CHECK(cfp->u.n.min == 0.0f);
+    }
+
+    check_roundtrip(rig, "iq_center", "14080000");
+    check_roundtrip(rig, "iq_center", "300000000000");
+    check_roundtrip(rig, "iq_center", "0");
+
+    /* Leading/trailing whitespace is accepted and -0 normalises to "0". */
+    TEST_CHECK(set_by_name(rig, "iq_center", " 7074000 ") == RIG_OK);
+    TEST_CHECK(get_by_name(rig, "iq_center", got, sizeof(got)) == RIG_OK);
+    TEST_CHECK(strcmp(got, "7074000") == 0);
+    TEST_CHECK(set_by_name(rig, "iq_center", "-0") == RIG_OK);
+    TEST_CHECK(get_by_name(rig, "iq_center", got, sizeof(got)) == RIG_OK);
+    TEST_CHECK(strcmp(got, "0") == 0);
+
+    /* Reject malformed, out-of-range and non-finite inputs without clobbering
+     * the existing value. */
+    check_roundtrip(rig, "iq_center", "14080000");
+
+    for (i = 0; i < (int)(sizeof(bogus) / sizeof(bogus[0])); i++)
+    {
+        check_rejected(rig, "iq_center", bogus[i]);
+    }
+
+    TEST_CHECK(get_by_name(rig, "iq_center", got, sizeof(got)) == RIG_OK);
+    TEST_CHECK(strcmp(got, "14080000") == 0);
+
+    rig_cleanup(rig);
+}
+
+
 /* ================================================================== */
 /* Test list                                                           */
 /* ================================================================== */
@@ -787,6 +836,7 @@ TEST_LIST =
     { "vita_port_defaults_to_4991",         test_vita_port_defaults_to_4991 },
     { "vita_port_roundtrip",                test_vita_port_roundtrip },
     { "vita_port_rejects_out_of_range",     test_vita_port_rejects_out_of_range },
+    { "iq_center_roundtrip_and_malformed_rejection", test_iq_center_roundtrip_and_malformed_rejection },
     { "slice_accepts_a_to_h",               test_slice_accepts_a_to_h },
     { "slice_accepts_lower_case",           test_slice_accepts_lower_case },
     { "slice_rejects_out_of_range",         test_slice_rejects_out_of_range },

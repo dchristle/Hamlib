@@ -38,8 +38,11 @@
 
 #include <hamlib/rig.h>
 #include <hamlib/riglist.h>
+#include <hamlib/rig_state.h>
 
 #include "smartsdr_mock.h"
+#include "smartsdr_priv.h"
+#include "smartsdr_session.h"
 #include "stream.h"
 
 #define MOCK_TIMEOUT_MS   "300"
@@ -1846,6 +1849,304 @@ static void test_iq_open_with_unknown_pan_center_and_initial_refusal_retries(voi
 }
 
 
+static void test_iq_center_set_replace_hold_release_and_refusal(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+    hamlib_token_t tok;
+    char got[64];
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "pan=0x40000000 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2");
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000000 center=14.074000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = open_on_mock(&m);
+    tok = rig_token_lookup(rig, "iq_center");
+    TEST_ASSERT(tok != RIG_CONF_END);
+
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 96000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(stream_center_freq(iq) == 14074000.0);
+
+    /* Setting iq_center on an open stream moves the pan immediately. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "14090000") == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.090000"));
+    TEST_CHECK(stream_center_freq(iq) == 14090000.0);
+
+    /* Tuning the slice while held uses autopan=0 and keeps the held centre. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14060000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 0 14.060000 autopan=0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000000 center="));
+    TEST_CHECK(stream_center_freq(iq) == 14090000.0);
+
+    /* Replacing the held centre moves the pan to the new value. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "14060000") == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.060000"));
+    TEST_CHECK(stream_center_freq(iq) == 14060000.0);
+
+    /* Even when held_hz equals slice_hz, an external pan move within reach is
+     * restored back to held_hz on the next slice follow. */
+    smartsdr_mock_push_status(&m, "display pan 0x40000000 center=14.065000 "
+                              "bandwidth=0.200000");
+    {
+        char resp[SMARTSDR_RESP_LEN];
+        TEST_CHECK(smartsdr_transaction_resp(rig, "ping", resp, sizeof(resp)) == RIG_OK);
+    }
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14060000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.060000"));
+
+    /* Radio refusal returns an error, keeps the prior held setting, and does
+     * not publish the refused centre. */
+    smartsdr_mock_fail(&m, "display pan set 0x40000000 center=", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "14110000") != RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.110000"));
+    TEST_CHECK(stream_center_freq(iq) == 14060000.0);
+    TEST_CHECK(rig_get_conf2(rig, tok, got, sizeof(got)) == RIG_OK);
+    TEST_CHECK(strcmp(got, "14060000") == 0);
+    smartsdr_mock_fail(&m, NULL, NULL);
+
+    /* Tune away from held centre, then release with 0: pan returns to slice
+     * immediately and subsequent tunes resume autopan=1 and slice following. */
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14080000.0) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "0") == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.080000"));
+    TEST_CHECK(stream_center_freq(iq) == 14080000.0);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7074000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 0 7.074000 autopan=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=7.074000"));
+    TEST_CHECK(stream_center_freq(iq) == 7074000.0);
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_iq_center_pre_open_reopen_created_pan_and_reconnect(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+    struct smartsdr_priv_data *priv;
+    hamlib_token_t tok;
+    int waited;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.074000 mode=DIGU "
+        "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+        "pan=0x0 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.074000 mode=DIGU "
+        "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+        "pan=0x0 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_reply(&m, "display pan c", "0x40000005");
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    /* Set iq_center BEFORE rig_open(): created pan starts at held centre. */
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR_IQ);
+    tok = rig_token_lookup(rig, "iq_center");
+    TEST_ASSERT(tok != RIG_CONF_END);
+    TEST_CHECK(rig_set_conf(rig, tok, "14090000") == RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = (struct smartsdr_priv_data *)rig_data_pointer(rig, RIG_PTRX_STATE);
+    priv = (struct smartsdr_priv_data *)((struct rig_state *)priv)->priv;
+
+    smartsdr_mock_forget(&m);
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 96000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan c freq=14.090000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000005 center="));
+    TEST_CHECK(stream_center_freq(iq) == 14090000.0);
+
+    /* Close and reopen: iq_center persists and applies again. */
+    rig_stream_close(rig, iq);
+    smartsdr_mock_forget(&m);
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 48000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan c freq=14.090000"));
+    TEST_CHECK(stream_center_freq(iq) == 14090000.0);
+
+    /* Reconnect with a new handle and an existing pan at 14.100: held centre
+     * persists across reconnect and moves the new session's pan on reopen. */
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_set_handle(&m, "5678EF01");
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 2 in_use=1 RF_frequency=14.100000 mode=USB "
+        "client_handle=0x5678EF01 tx=1 active=1 pan=0x40000009 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 2",
+        "slice 2 in_use=1 RF_frequency=14.100000 mode=USB "
+        "client_handle=0x5678EF01 tx=1 active=1 pan=0x40000009 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000009 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    smartsdr_mock_disconnect(&m);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_SOCKET_ERROR);
+    for (waited = 0; waited < 15000; waited += 25)
+    {
+        int lost;
+
+        pthread_mutex_lock(&priv->state_lock);
+        lost = priv->session_lost;
+        pthread_mutex_unlock(&priv->state_lock);
+        if (smartsdr_mock_connections(&m) >= 2 && !lost)
+        {
+            break;
+        }
+        usleep(25 * 1000);
+    }
+    {
+        int lost;
+
+        pthread_mutex_lock(&priv->state_lock);
+        lost = priv->session_lost;
+        pthread_mutex_unlock(&priv->state_lock);
+        TEST_CHECK(smartsdr_mock_connections(&m) >= 2 && !lost);
+    }
+
+    rig_stream_close(rig, iq);
+    smartsdr_mock_forget(&m);
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 96000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000009 center=14.090000"));
+    TEST_CHECK(stream_center_freq(iq) == 14090000.0);
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_iq_center_applies_even_when_slice_freq_unknown(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+    hamlib_token_t tok;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    /* Slice exists with pan, but RF_frequency has not arrived yet (0 Hz). */
+    strcpy(m.slice_status, "slice 0 in_use=1 mode=DIGU "
+           "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+           "pan=0x40000000 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2");
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = open_on_mock(&m);
+    tok = rig_token_lookup(rig, "iq_center");
+    TEST_ASSERT(tok != RIG_CONF_END);
+    TEST_CHECK(rig_set_conf(rig, tok, "14080000") == RIG_OK);
+
+    smartsdr_mock_forget(&m);
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 48000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.080000"));
+    TEST_CHECK(stream_center_freq(iq) == 14080000.0);
+
+    /* Releasing iq_center while slice_hz is still 0 succeeds and arms
+     * iq_center_pending so the first slice tune centers on the dial. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "0") == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000000 center="));
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14074000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000000 center=14.074000"));
+    TEST_CHECK(stream_center_freq(iq) == 14074000.0);
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_iq_center_ignores_previous_owners_pan_after_slice_loss(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+    hamlib_token_t tok;
+    char resp[SMARTSDR_RESP_LEN];
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.074000 mode=DIGU "
+        "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+        "pan=0x40000001 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.074000 mode=DIGU "
+        "client_handle=0x" SMARTSDR_MOCK_HANDLE " tx=1 active=1 "
+        "pan=0x40000001 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.074000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000001");
+
+    rig = open_on_mock_model(&m, RIG_MODEL_SMARTSDR_IQ);
+    tok = rig_token_lookup(rig, "iq_center");
+    TEST_ASSERT(tok != RIG_CONF_END);
+
+    iq = open_stream(rig, RIG_STREAM_TYPE_IQ_RX, 96000, 1,
+                     RIG_STREAM_FORMAT_IQ_CF32);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(stream_center_freq(iq) == 14074000.0);
+
+    /* Owned slice changes ownership to another client while IQ is active. */
+    smartsdr_mock_push_status(
+        &m,
+        "slice 1 in_use=1 RF_frequency=21.074000 mode=USB "
+        "client_handle=0xDEADBEEF tx=1 active=1 pan=0x40000001");
+    TEST_CHECK(smartsdr_transaction_resp(rig, "ping", resp, sizeof(resp)) == RIG_OK);
+
+    /* Subsequent iq_center and tune calls must never touch 0x40000001 or slice 1. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_conf(rig, tok, "14090000") == RIG_OK);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14080000.0) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1"));
+
+    rig_stream_close(rig, iq);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "iq_samples_are_little_endian_and_normalised", test_iq_samples_are_little_endian_and_normalised },
@@ -1874,6 +2175,10 @@ TEST_LIST =
     { "iq_receive_iq_model_startup_probe_and_first_real_tune_centers_pan", test_iq_receive_iq_model_startup_probe_and_first_real_tune_centers_pan },
     { "iq_receive_iq_pre_open_tune_keeps_subsequent_in_range_retune_stable", test_iq_receive_iq_pre_open_tune_keeps_subsequent_in_range_retune_stable },
     { "iq_open_with_unknown_pan_center_and_initial_refusal_retries", test_iq_open_with_unknown_pan_center_and_initial_refusal_retries },
+    { "iq_center_set_replace_hold_release_and_refusal", test_iq_center_set_replace_hold_release_and_refusal },
+    { "iq_center_pre_open_reopen_created_pan_and_reconnect", test_iq_center_pre_open_reopen_created_pan_and_reconnect },
+    { "iq_center_applies_even_when_slice_freq_unknown", test_iq_center_applies_even_when_slice_freq_unknown },
+    { "iq_center_ignores_previous_owners_pan_after_slice_loss", test_iq_center_ignores_previous_owners_pan_after_slice_loss },
 #ifdef HAVE_SAMPLERATE
     { "resampled_rx_anchors_scale_once",    test_resampled_rx_anchors_scale_once },
 #endif

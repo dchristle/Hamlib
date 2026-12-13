@@ -242,6 +242,9 @@ struct smartsdr_priv_data
     uint64_t iq_session_gen;            /* session generation that bound iq_pan_id */
     struct smartsdr_stream_state *iq_stream; /* identity of open IQ RX stream */
     int iq_center_pending;              /* force-center on the next RX slice tune */
+    double iq_held_center_hz;           /* iq_center token: hold pan center here
+                                         * regardless of slice movement, 0 = follow
+                                         * slice. Preserved across restarts. */
     double initial_slice_freq_hz;       /* first RF_frequency reported for bound slice */
     uint8_t slice_user_tuned;           /* application tuned bound slice off initial freq */
     /* Set once when the radio stops answering; the stream threads poll it so
@@ -357,6 +360,7 @@ struct smartsdr_priv_data
 #define TOK_TX_AUDIO_SOURCE TOKEN_BACKEND(8)
 #define TOK_LIVENESS_TIMEOUT TOKEN_BACKEND(9)
 #define TOK_VITA_PORT        TOKEN_BACKEND(10)
+#define TOK_IQ_CENTER        TOKEN_BACKEND(11)
 
 /* Radio UDP port carrying VITA-49 IQ/audio (same as Flex GUI clients), and
  * the default for the vita_port token. */
