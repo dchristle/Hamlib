@@ -182,6 +182,7 @@ struct rig_stream
     int tx_target_count;            /* Valid entries (<= depth) */
     int tx_burst_open;              /* A muted EOB can end an audible burst */
     int tx_eob_pending;             /* A short final write may end via drain */
+    int tx_flush_requested;         /* Backend drain needs a partial frame now */
     int unbound_tx_targets;         /* FIFO suffix awaiting a sealed resampler's final index */
 
     /* Write-status event FIFO (TX streams; protected by ringbuf.lock).
@@ -258,6 +259,7 @@ enum stream_tx_wait_result
 {
     STREAM_TX_DATA,
     STREAM_TX_TARGET,
+    STREAM_TX_FLUSH,
     STREAM_TX_PAUSED,
     STREAM_TX_STOPPED,
     STREAM_TX_TIMEOUT

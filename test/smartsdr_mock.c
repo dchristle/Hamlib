@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@
 #include <netinet/tcp.h>
 #endif
 #include <sys/time.h>
+#include <time.h>
 
 
 /* A radio the backend can open: slice A in use, tuned and reporting the
@@ -278,6 +280,58 @@ void smartsdr_mock_delay(struct smartsdr_mock *m, const char *prefix, int ms)
 }
 
 
+void smartsdr_mock_hold(struct smartsdr_mock *m, const char *prefix)
+{
+    pthread_mutex_lock(&m->lock);
+    m->hold_gen++;
+    strncpy(m->hold_prefix, prefix ? prefix : "", sizeof(m->hold_prefix) - 1);
+    m->hold_prefix[sizeof(m->hold_prefix) - 1] = '\0';
+    m->hold_active = (prefix != NULL && prefix[0] != '\0');
+    m->hold_reached = 0;
+    pthread_cond_broadcast(&m->hold_cond);
+    pthread_mutex_unlock(&m->lock);
+}
+
+
+int smartsdr_mock_wait_held(struct smartsdr_mock *m, int timeout_ms)
+{
+    struct timespec ts;
+    int reached;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&m->lock);
+    while (!m->hold_reached && !m->stop)
+    {
+        if (pthread_cond_timedwait(&m->hold_cond, &m->lock, &ts) == ETIMEDOUT)
+        {
+            break;
+        }
+    }
+    reached = m->hold_reached;
+    pthread_mutex_unlock(&m->lock);
+    return reached;
+}
+
+
+void smartsdr_mock_release(struct smartsdr_mock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    m->hold_gen++;
+    m->hold_active = 0;
+    m->hold_prefix[0] = '\0';
+    pthread_cond_broadcast(&m->hold_cond);
+    pthread_mutex_unlock(&m->lock);
+}
+
+
 int smartsdr_mock_wait_udp(struct smartsdr_mock *m, int timeout_ms)
 {
     int waited;
@@ -442,12 +496,113 @@ static int mock_count_marked(const uint8_t *buf, size_t len)
 }
 
 
+static void mock_inspect_tx_payload(const uint8_t *buf, size_t len,
+                                    int *pos_mark, int *neg_mark,
+                                    int *stereo_mismatch, int *nonfinite)
+{
+    size_t off;
+    int pos = 0, neg = 0, mismatch = 0, bad_fp = 0;
+
+    for (off = 28; off + 8 <= len; off += 8)
+    {
+        uint32_t lb = ((uint32_t)buf[off] << 24)
+                      | ((uint32_t)buf[off + 1] << 16)
+                      | ((uint32_t)buf[off + 2] << 8)
+                      | (uint32_t)buf[off + 3];
+        uint32_t rb = ((uint32_t)buf[off + 4] << 24)
+                      | ((uint32_t)buf[off + 5] << 16)
+                      | ((uint32_t)buf[off + 6] << 8)
+                      | (uint32_t)buf[off + 7];
+        float l, r, diff;
+
+        memcpy(&l, &lb, sizeof(l));
+        memcpy(&r, &rb, sizeof(r));
+        if (!isfinite(l) || !isfinite(r))
+        {
+            bad_fp++;
+            mismatch++;
+            continue;
+        }
+        diff = l - r;
+        if (diff > 1e-4f || diff < -1e-4f)
+        {
+            mismatch++;
+        }
+        if (l > SMARTSDR_MOCK_TX_MARK - 0.05f && l < SMARTSDR_MOCK_TX_MARK + 0.05f)
+        {
+            pos++;
+        }
+        if (r > SMARTSDR_MOCK_TX_MARK - 0.05f && r < SMARTSDR_MOCK_TX_MARK + 0.05f)
+        {
+            pos++;
+        }
+        if (l > -SMARTSDR_MOCK_TX_MARK - 0.05f && l < -SMARTSDR_MOCK_TX_MARK + 0.05f)
+        {
+            neg++;
+        }
+        if (r > -SMARTSDR_MOCK_TX_MARK - 0.05f && r < -SMARTSDR_MOCK_TX_MARK + 0.05f)
+        {
+            neg++;
+        }
+    }
+
+    *pos_mark = pos;
+    *neg_mark = neg;
+    *stereo_mismatch = mismatch;
+    *nonfinite = bad_fp;
+}
+
+
 int smartsdr_mock_tx_marked(struct smartsdr_mock *m)
 {
     int n;
 
     pthread_mutex_lock(&m->lock);
     n = m->tx_marked;
+    pthread_mutex_unlock(&m->lock);
+    return n;
+}
+
+
+int smartsdr_mock_tx_near_mark(struct smartsdr_mock *m)
+{
+    int n;
+
+    pthread_mutex_lock(&m->lock);
+    n = m->tx_near_mark;
+    pthread_mutex_unlock(&m->lock);
+    return n;
+}
+
+
+int smartsdr_mock_tx_near_neg_mark(struct smartsdr_mock *m)
+{
+    int n;
+
+    pthread_mutex_lock(&m->lock);
+    n = m->tx_near_neg_mark;
+    pthread_mutex_unlock(&m->lock);
+    return n;
+}
+
+
+int smartsdr_mock_tx_stereo_mismatch(struct smartsdr_mock *m)
+{
+    int n;
+
+    pthread_mutex_lock(&m->lock);
+    n = m->tx_stereo_mismatch;
+    pthread_mutex_unlock(&m->lock);
+    return n;
+}
+
+
+int smartsdr_mock_tx_nonfinite(struct smartsdr_mock *m)
+{
+    int n;
+
+    pthread_mutex_lock(&m->lock);
+    n = m->tx_nonfinite;
     pthread_mutex_unlock(&m->lock);
     return n;
 }
@@ -526,6 +681,10 @@ void smartsdr_mock_capture_tx(struct smartsdr_mock *m)
     m->tx_capture = 1;
     m->tx_count = 0;
     m->tx_bytes = 0;
+    m->tx_near_mark = 0;
+    m->tx_near_neg_mark = 0;
+    m->tx_stereo_mismatch = 0;
+    m->tx_nonfinite = 0;
     m->tx_first_us = 0;
     m->tx_last_us = 0;
     pthread_mutex_unlock(&m->lock);
@@ -724,6 +883,21 @@ static void mock_handle_command(struct smartsdr_mock *m, const char *line)
         {
             usleep((useconds_t)delay_ms * 1000);
         }
+
+        pthread_mutex_lock(&m->lock);
+        if (m->hold_active && m->hold_prefix[0] != '\0'
+                && strncmp(cmd, m->hold_prefix, strlen(m->hold_prefix)) == 0)
+        {
+            unsigned gen = m->hold_gen;
+
+            m->hold_reached = 1;
+            pthread_cond_broadcast(&m->hold_cond);
+            while (m->hold_active && m->hold_gen == gen && !m->stop)
+            {
+                pthread_cond_wait(&m->hold_cond, &m->lock);
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
     }
 
     {
@@ -927,10 +1101,19 @@ static void *mock_run(void *arg)
             if (n > 0)
             {
                 int marked = mock_count_marked(datagram, (size_t)n);
+                int pos_mark = 0, neg_mark = 0, stereo_mismatch = 0, nonfinite = 0;
+
+                mock_inspect_tx_payload(datagram, (size_t)n,
+                                        &pos_mark, &neg_mark,
+                                        &stereo_mismatch, &nonfinite);
 
                 pthread_mutex_lock(&m->lock);
 
                 m->tx_marked += marked;
+                m->tx_near_mark += pos_mark;
+                m->tx_near_neg_mark += neg_mark;
+                m->tx_stereo_mismatch += stereo_mismatch;
+                m->tx_nonfinite += nonfinite;
 
                 if (!mock_tx_header_ok(datagram, (size_t)n))
                 {
@@ -1080,6 +1263,7 @@ void smartsdr_mock_start(struct smartsdr_mock *m)
     m->udp_fd = -1;
     mock_udp_open(m);
     pthread_mutex_init(&m->lock, NULL);
+    pthread_cond_init(&m->hold_cond, NULL);
 
     strncpy(m->handle, SMARTSDR_MOCK_HANDLE, sizeof(m->handle) - 1);
     strncpy(m->slice_status, smartsdr_mock_default_slice,
@@ -1124,7 +1308,12 @@ void smartsdr_mock_stop(struct smartsdr_mock *m)
         return;
     }
 
+    pthread_mutex_lock(&m->lock);
     m->stop = 1;
+    m->hold_gen++;
+    m->hold_active = 0;
+    pthread_cond_broadcast(&m->hold_cond);
+    pthread_mutex_unlock(&m->lock);
     pthread_join(m->thread, NULL);
 
     if (m->udp_fd >= 0)
@@ -1140,6 +1329,7 @@ void smartsdr_mock_stop(struct smartsdr_mock *m)
         m->listen_fd = -1;
     }
 
+    pthread_cond_destroy(&m->hold_cond);
     pthread_mutex_destroy(&m->lock);
     m->started = 0;
 }

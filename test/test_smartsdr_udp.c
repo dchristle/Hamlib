@@ -2147,6 +2147,596 @@ static void test_iq_center_ignores_previous_owners_pan_after_slice_loss(void)
 }
 
 
+static void test_tx_drain_delivers_partial_final_frame_before_immediate_close(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    /* 128 + 37 stereo pairs = 330 marked floats (one full frame + partial tail). */
+    float samples[(128 + 37) * 2];
+    size_t written = 0;
+    struct rig_stream_stats stats;
+    int i;
+    int rc;
+
+    for (i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+
+    rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, NULL);
+    TEST_ASSERT(rc == RIG_OK && written == sizeof(samples));
+
+    rc = rig_stream_drain(rig, tx, 2000);
+    TEST_CHECK(rc == RIG_OK);
+    TEST_CHECK(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.underruns == 0);
+    TEST_MSG("unexpected TX underruns during normal drain: %u",
+             (unsigned)stats.underruns);
+
+    /* Close immediately after drain returns RIG_OK. */
+    rig_stream_close(rig, tx);
+
+    /* Wait for loopback UDP recv in mock thread after sendto already
+     * returned before drain completed. */
+    for (i = 0; i < 200 && smartsdr_mock_tx_marked(&m) < 330; i++)
+    {
+        usleep(5 * 1000);
+    }
+
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == 330);
+    TEST_MSG("expected 330 marked floats delivered before close, got %d",
+             smartsdr_mock_tx_marked(&m));
+    TEST_CHECK(smartsdr_mock_tx_bad_header(&m) == 0);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_tx_drain_exact_frame_and_polling_partial_before_close(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    /* Phase 1: exact 256 stereo pairs (512 floats) drained via 20 ms polls.
+     * Phase 2: partial 37-pair tail (74 floats) drained via 20 ms polls. */
+    float exact[256 * 2];
+    float partial[37 * 2];
+    size_t written = 0;
+    int i;
+    int rc;
+
+    for (i = 0; i < (int)(sizeof(exact) / sizeof(exact[0])); i++)
+    {
+        exact[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+    for (i = 0; i < (int)(sizeof(partial) / sizeof(partial[0])); i++)
+    {
+        partial[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+
+    TEST_ASSERT(rig_stream_write(rig, tx, exact, sizeof(exact), &written, 1000, NULL) == RIG_OK);
+
+    rc = -RIG_ETIMEOUT;
+    for (i = 0; i < 100 && rc == -RIG_ETIMEOUT; i++)
+    {
+        rc = rig_stream_drain(rig, tx, 20);
+    }
+    TEST_CHECK(rc == RIG_OK);
+    for (i = 0; i < 200 && smartsdr_mock_tx_marked(&m) < 512; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == 512);
+    TEST_MSG("expected 512 marked floats after exact-frame drain, got %d",
+             smartsdr_mock_tx_marked(&m));
+
+    TEST_ASSERT(rig_stream_write(rig, tx, partial, sizeof(partial), &written, 1000, NULL) == RIG_OK);
+
+    rc = -RIG_ETIMEOUT;
+    for (i = 0; i < 100 && rc == -RIG_ETIMEOUT; i++)
+    {
+        rc = rig_stream_drain(rig, tx, 20);
+    }
+    TEST_CHECK(rc == RIG_OK);
+
+    rig_stream_close(rig, tx);
+
+    for (i = 0; i < 200 && smartsdr_mock_tx_marked(&m) < 586; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == 586);
+    TEST_MSG("expected 586 marked floats, got %d", smartsdr_mock_tx_marked(&m));
+    TEST_CHECK(smartsdr_mock_tx_bad_header(&m) == 0);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+#ifdef HAVE_SAMPLERATE
+static void test_tx_drain_delivers_resampled_mono_s16_before_close(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    /* 48 kHz mono S16 20 ms block -> 24 kHz stereo F32 (~480 stereo pairs).
+     * First 768 samples (+16384 -> ~+0.5f) fill the first 3 full 128-pair VITA
+     * packets; final 192 samples (-16384 -> ~-0.5f) occupy the 4th partial
+     * final packet, proving both stereo integrity and partial-tail delivery. */
+    int16_t pcm[960];
+    size_t written = 0;
+    struct rig_stream_stats stats;
+    int i;
+    int rc;
+
+    for (i = 0; i < 768; i++)
+    {
+        pcm[i] = 16384;
+    }
+    for (i = 768; i < 960; i++)
+    {
+        pcm[i] = -16384;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = open_on_mock(&m);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, 48000, 1,
+                     RIG_STREAM_FORMAT_PCM_S16);
+    TEST_ASSERT(tx != NULL);
+
+    smartsdr_mock_capture_tx(&m);
+    rc = rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 1000, NULL);
+    TEST_ASSERT(rc == RIG_OK && written == sizeof(pcm));
+
+    rc = rig_stream_drain(rig, tx, 2000);
+    TEST_CHECK(rc == RIG_OK);
+    TEST_CHECK(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.underruns == 0);
+
+    rig_stream_close(rig, tx);
+
+    /* Wait for loopback UDP recv of all 4 packets including the negative tail. */
+    for (i = 0; i < 200 && smartsdr_mock_tx_near_neg_mark(&m) < 140; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(smartsdr_mock_tx_count(&m) >= 4 && smartsdr_mock_tx_count(&m) <= 5);
+    TEST_MSG("expected 4-5 TX VITA packets for 480 resampled pairs, got %d",
+             smartsdr_mock_tx_count(&m));
+    TEST_CHECK(smartsdr_mock_tx_near_mark(&m) >= 650
+               && smartsdr_mock_tx_near_mark(&m) <= 780);
+    TEST_MSG("expected 650..780 positive resampled ~+0.5f floats, got %d",
+             smartsdr_mock_tx_near_mark(&m));
+    TEST_CHECK(smartsdr_mock_tx_near_neg_mark(&m) >= 140
+               && smartsdr_mock_tx_near_neg_mark(&m) <= 200);
+    TEST_MSG("expected 140..200 negative partial-tail ~-0.5f floats, got %d",
+             smartsdr_mock_tx_near_neg_mark(&m));
+    TEST_CHECK(smartsdr_mock_tx_nonfinite(&m) == 0);
+    TEST_MSG("expected 0 nonfinite TX samples, got %d",
+             smartsdr_mock_tx_nonfinite(&m));
+    TEST_CHECK(smartsdr_mock_tx_stereo_mismatch(&m) == 0);
+    TEST_MSG("expected 0 stereo L/R mismatches, got %d",
+             smartsdr_mock_tx_stereo_mismatch(&m));
+    TEST_CHECK(smartsdr_mock_tx_bad_header(&m) == 0);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+#endif
+
+
+static void test_tx_drain_waits_for_zero_length_eob_unkey(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    float samples[128 * 2];
+    size_t written = 0;
+    struct rig_stream_write_info sob = {0};
+    struct rig_stream_write_info eob = {0};
+    int i;
+    int rc;
+
+    for (i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+
+    sob.flags = RIG_STREAM_TIME_FLAG_SOB;
+    rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, &sob);
+    TEST_ASSERT(rc == RIG_OK && written == sizeof(samples));
+
+    /* Drain the audio first, then hold the reply to xmit 0 and queue a
+     * zero-length EOB on an empty ring so any pop-vs-pending gap lets drain
+     * return prematurely while xmit 0 is still in flight. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "xmit 1", 1, 1000) == 1);
+
+    smartsdr_mock_hold(&m, "xmit 0");
+    eob.flags = RIG_STREAM_TIME_FLAG_EOB;
+    rc = rig_stream_write(rig, tx, samples, 0, &written, 1000, &eob);
+    TEST_ASSERT(rc == RIG_OK);
+
+    /* Checkpoint 1: prove xmit 0 has actually arrived at the mock and its
+     * reply is held. Drain must remain pending (-RIG_ETIMEOUT). */
+    TEST_ASSERT(smartsdr_mock_wait_held(&m, 2000));
+    TEST_CHECK(rig_stream_drain(rig, tx, 30) == -RIG_ETIMEOUT);
+    TEST_MSG("drain returned early while xmit 0 reply was held");
+
+    /* Checkpoint 2: release xmit 0 reply and verify drain completes cleanly. */
+    smartsdr_mock_release(&m);
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_tx_drain_fails_on_eob_unkey_refusal_and_close_retries(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    float samples[128 * 2];
+    size_t written = 0;
+    struct rig_stream_write_info sob = {0};
+    struct rig_stream_write_info eob = {0};
+    int i;
+    int rc;
+
+    for (i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+
+    sob.flags = RIG_STREAM_TIME_FLAG_SOB;
+    rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, &sob);
+    TEST_ASSERT(rc == RIG_OK && written == sizeof(samples));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "xmit 1", 1, 1000) == 1);
+
+    /* Radio refuses the EOB unkey command: drain must fail rather than report
+     * success, and close must retain keyed state and retry xmit 0. */
+    smartsdr_mock_fail(&m, "xmit 0", "50000001");
+    eob.flags = RIG_STREAM_TIME_FLAG_EOB;
+    rc = rig_stream_write(rig, tx, samples, 0, &written, 1000, &eob);
+    TEST_ASSERT(rc == RIG_OK);
+
+    rc = rig_stream_drain(rig, tx, 2000);
+    TEST_CHECK(rc == -RIG_EIO);
+    TEST_MSG("expected -RIG_EIO on refused EOB unkey, got %d (%s)",
+             rc, rigerror(rc));
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 2);
+    TEST_MSG("expected close to retry xmit 0 after EOB refusal, saw %d",
+             smartsdr_mock_count(&m, "xmit 0"));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_tx_drain_reports_sendto_failure_and_marks_failed(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    struct smartsdr_priv_data *priv;
+    float samples[128 * 2];
+    size_t written = 0;
+    struct rig_stream_stats stats;
+    int i;
+    int rc;
+
+    for (i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+
+    priv = (struct smartsdr_priv_data *)
+           ((struct rig_state *)rig_data_pointer(rig, RIG_PTRX_STATE))->priv;
+
+    /* Set destination port to 0 under stream_session_mutex so sendto() fails
+     * synchronously (EADDRNOTAVAIL/EINVAL/WSAEADDRNOTAVAIL) without closing
+     * priv->udp_sock or racing smartsdr_dispatch_thread. */
+    pthread_mutex_lock(&priv->stream_session_mutex);
+    priv->radio_udp_addr.sin_port = 0;
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+
+    rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, NULL);
+    TEST_CHECK(rc == RIG_OK || rc == -RIG_EIO);
+
+    rc = rig_stream_drain(rig, tx, 2000);
+    TEST_CHECK(rc == -RIG_EIO);
+    TEST_MSG("expected -RIG_EIO on sendto failure, got %d (%s)", rc, rigerror(rc));
+
+    TEST_CHECK(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_SOCKET_ERROR);
+
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_tx_cancel_stops_worker_without_silence_flood(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    struct smartsdr_stream_state *ss;
+    float prime[128 * 2];
+    size_t written = 0;
+    int exited = 0;
+    int after;
+    int i;
+
+    for (i = 0; i < (int)(sizeof(prime) / sizeof(prime[0])); i++)
+    {
+        prime[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+    TEST_CHECK(tx->cancel != NULL);
+    ss = (struct smartsdr_stream_state *)tx->backend_priv;
+    TEST_ASSERT(ss != NULL);
+
+    /* Prime the TX worker and wait for the mock to receive that frame so the
+     * worker is settled in its wait loop before cancellation begins. */
+    TEST_ASSERT(rig_stream_write(rig, tx, prime, sizeof(prime), &written, 1000, NULL) == RIG_OK);
+    TEST_ASSERT(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    for (i = 0; i < 200 && smartsdr_mock_tx_marked(&m) < 256; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_ASSERT(smartsdr_mock_tx_marked(&m) == 256);
+
+    smartsdr_mock_capture_tx(&m);
+
+    /* Simulate stream_teardown() marking the ring closing before calling
+     * smartsdr_stream_close(). Without stream->cancel / rb->closing check,
+     * smartsdr_tx_thread never exits and spins sending silence packets. */
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    tx->ringbuf.closing = 1;
+    if (tx->cancel)
+    {
+        tx->cancel(tx);
+    }
+    pthread_cond_broadcast(&tx->ringbuf.data_available);
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+
+    /* Drain must immediately report -RIG_ENAVAIL once closing/cancelled. */
+    TEST_CHECK(rig_stream_drain(rig, tx, 500) == -RIG_ENAVAIL);
+
+    /* Wait for the observable worker exit checkpoint rather than an arbitrary
+     * sleep: once tx_thread_exited is set, no more packets can be submitted. */
+    for (i = 0; i < 400; i++)
+    {
+        pthread_mutex_lock(&tx->ringbuf.lock);
+        exited = ss->tx_thread_exited;
+        pthread_mutex_unlock(&tx->ringbuf.lock);
+        if (exited)
+        {
+            break;
+        }
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(exited);
+    TEST_MSG("TX worker did not observe cancellation and exit");
+
+    /* Closing joins the exited worker and sends stream remove over TCP; the
+     * mock drains all queued loopback UDP datagrams before handling TCP, so
+     * every packet submitted before exit is accounted for once close returns. */
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    after = smartsdr_mock_tx_count(&m);
+    TEST_CHECK(after <= 1);
+    TEST_MSG("closing ring flooded %d silence packets", after);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_tx_cancel_while_waiting_on_session_mutex_drops_packet(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    struct smartsdr_priv_data *priv;
+    struct smartsdr_stream_state *ss;
+    float samples[128 * 2];
+    size_t written = 0;
+    int in_flight = 0;
+    int exited = 0;
+    int i;
+
+    for (i = 0; i < (int)(sizeof(samples) / sizeof(samples[0])); i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "2000");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+    priv = (struct smartsdr_priv_data *)
+           ((struct rig_state *)rig_data_pointer(rig, RIG_PTRX_STATE))->priv;
+    ss = (struct smartsdr_stream_state *)tx->backend_priv;
+    TEST_ASSERT(ss != NULL);
+
+    /* Prime and drain one frame first, then pause TX so the 100 ms silence
+     * timer cannot fire while stream_session_mutex is held. */
+    TEST_ASSERT(rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, NULL) == RIG_OK);
+    TEST_ASSERT(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    for (i = 0; i < 200 && smartsdr_mock_tx_marked(&m) < 256; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_ASSERT(smartsdr_mock_tx_marked(&m) == 256);
+
+    smartsdr_mock_capture_tx(&m);
+
+    /* Hold stream_session_mutex (simulating an in-flight control operation),
+     * enqueue one frame while paused, then resume so the worker immediately
+     * claims the frame and blocks on stream_session_mutex. Always release the
+     * mutex before any TEST_ASSERT/TEST_CHECK. */
+    {
+        int write_rc;
+        int resume_rc;
+
+        pthread_mutex_lock(&priv->stream_session_mutex);
+        write_rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+                                    1000, NULL);
+        resume_rc = rig_stream_resume(rig, tx);
+        if (write_rc == RIG_OK && resume_rc == RIG_OK)
+        {
+            for (i = 0; i < 400; i++)
+            {
+                pthread_mutex_lock(&tx->ringbuf.lock);
+                in_flight = (tx->ringbuf.count == 0
+                             && ss->tx_dispatch_status == -RIG_ETIMEOUT);
+                pthread_mutex_unlock(&tx->ringbuf.lock);
+                if (in_flight)
+                {
+                    break;
+                }
+                usleep(5 * 1000);
+            }
+            if (in_flight)
+            {
+                /* Give the worker a brief moment to pass its pre-lock check and
+                 * block on stream_session_mutex before we cancel. */
+                usleep(20 * 1000);
+                pthread_mutex_lock(&tx->ringbuf.lock);
+                tx->ringbuf.closing = 1;
+                if (tx->cancel)
+                {
+                    tx->cancel(tx);
+                }
+                pthread_cond_broadcast(&tx->ringbuf.data_available);
+                pthread_mutex_unlock(&tx->ringbuf.lock);
+            }
+        }
+        pthread_mutex_unlock(&priv->stream_session_mutex);
+
+        TEST_ASSERT(write_rc == RIG_OK);
+        TEST_ASSERT(resume_rc == RIG_OK);
+        TEST_ASSERT(in_flight);
+    }
+
+    for (i = 0; i < 400; i++)
+    {
+        pthread_mutex_lock(&tx->ringbuf.lock);
+        exited = ss->tx_thread_exited;
+        pthread_mutex_unlock(&tx->ringbuf.lock);
+        if (exited)
+        {
+            break;
+        }
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(exited);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_tx_count(&m) == 0);
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == 256);
+    TEST_MSG("cancelled packet was sent after stream_session_mutex released (count=%d marked=%d)",
+             smartsdr_mock_tx_count(&m), smartsdr_mock_tx_marked(&m));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 TEST_LIST =
 {
     { "iq_samples_are_little_endian_and_normalised", test_iq_samples_are_little_endian_and_normalised },
@@ -2179,7 +2769,15 @@ TEST_LIST =
     { "iq_center_pre_open_reopen_created_pan_and_reconnect", test_iq_center_pre_open_reopen_created_pan_and_reconnect },
     { "iq_center_applies_even_when_slice_freq_unknown", test_iq_center_applies_even_when_slice_freq_unknown },
     { "iq_center_ignores_previous_owners_pan_after_slice_loss", test_iq_center_ignores_previous_owners_pan_after_slice_loss },
+    { "tx_drain_delivers_partial_final_frame_before_immediate_close", test_tx_drain_delivers_partial_final_frame_before_immediate_close },
+    { "tx_drain_exact_frame_and_polling_partial_before_close", test_tx_drain_exact_frame_and_polling_partial_before_close },
+    { "tx_drain_waits_for_zero_length_eob_unkey", test_tx_drain_waits_for_zero_length_eob_unkey },
+    { "tx_drain_fails_on_eob_unkey_refusal_and_close_retries", test_tx_drain_fails_on_eob_unkey_refusal_and_close_retries },
+    { "tx_drain_reports_sendto_failure_and_marks_failed", test_tx_drain_reports_sendto_failure_and_marks_failed },
+    { "tx_cancel_stops_worker_without_silence_flood", test_tx_cancel_stops_worker_without_silence_flood },
+    { "tx_cancel_while_waiting_on_session_mutex_drops_packet", test_tx_cancel_while_waiting_on_session_mutex_drops_packet },
 #ifdef HAVE_SAMPLERATE
+    { "tx_drain_delivers_resampled_mono_s16_before_close", test_tx_drain_delivers_resampled_mono_s16_before_close },
     { "resampled_rx_anchors_scale_once",    test_resampled_rx_anchors_scale_once },
 #endif
     { NULL, NULL }

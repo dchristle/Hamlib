@@ -112,6 +112,11 @@ struct smartsdr_mock
     char swallow[64];           /* prefix to leave unanswered; empty for none */
     char delay_prefix[64];      /* prefix whose reply is held back */
     int delay_ms;
+    char hold_prefix[64];       /* prefix whose reply blocks until released */
+    int hold_active;
+    int hold_reached;
+    unsigned hold_gen;
+    pthread_cond_t hold_cond;
     char fail_prefix[64];       /* prefix to refuse; empty for none */
     char fail_code[16];         /* status the refusal carries */
 
@@ -126,6 +131,12 @@ struct smartsdr_mock
      * not tx_capture is set. Silence never matches, so this counts exactly
      * the samples of a burst written with the mark. */
     int tx_marked;
+    /* Transmitted big-endian payload floats within 0.05 of +/-SMARTSDR_MOCK_TX_MARK
+     * and stereo-pair channel mismatches (for converted TX waveform integrity). */
+    int tx_near_mark;
+    int tx_near_neg_mark;
+    int tx_stereo_mismatch;
+    int tx_nonfinite;
     /* TX audio datagrams whose header is not what the radio itself writes
      * on DAX audio (type, class ID, timestamp kinds). */
     int tx_bad_header;
@@ -218,6 +229,12 @@ void smartsdr_mock_fail(struct smartsdr_mock *m, const char *prefix,
 /* Hold back the reply to commands starting with prefix. */
 void smartsdr_mock_delay(struct smartsdr_mock *m, const char *prefix, int ms);
 
+/* Deterministically hold the reply to commands starting with prefix until
+ * smartsdr_mock_release() is called. */
+void smartsdr_mock_hold(struct smartsdr_mock *m, const char *prefix);
+int smartsdr_mock_wait_held(struct smartsdr_mock *m, int timeout_ms);
+void smartsdr_mock_release(struct smartsdr_mock *m);
+
 /* Send one VITA-49 data packet of num_floats float32 samples under the given
  * class code, with the supplied 4-bit packet counter. A test controls the
  * counter so it can skip deliberately and prove a gap is seen.
@@ -252,6 +269,10 @@ int64_t smartsdr_mock_tx_mean_interval_us(struct smartsdr_mock *m);
  * arrived when the first (or nth, from 1) command containing needle did (-1 if
  * none has). */
 int smartsdr_mock_tx_marked(struct smartsdr_mock *m);
+int smartsdr_mock_tx_near_mark(struct smartsdr_mock *m);
+int smartsdr_mock_tx_near_neg_mark(struct smartsdr_mock *m);
+int smartsdr_mock_tx_stereo_mismatch(struct smartsdr_mock *m);
+int smartsdr_mock_tx_nonfinite(struct smartsdr_mock *m);
 int smartsdr_mock_tx_bad_header(struct smartsdr_mock *m);
 int smartsdr_mock_tx_marked_at(struct smartsdr_mock *m, const char *needle);
 int smartsdr_mock_tx_marked_at_nth(struct smartsdr_mock *m, const char *needle,

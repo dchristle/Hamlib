@@ -2831,6 +2831,8 @@ enum stream_tx_wait_result stream_tx_wait_locked(struct rig_stream *stream,
 
         if (rb->count >= min_bytes) { return STREAM_TX_DATA; }
 
+        if (stream->tx_flush_requested) { return STREAM_TX_FLUSH; }
+
         if (expired || timeout_ms == 0)
         {
             if (expired && !rb->count && rb->write_total)

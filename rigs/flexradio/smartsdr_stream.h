@@ -76,6 +76,8 @@ extern void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv,
 
 extern int smartsdr_stream_open(RIG *rig, struct rig_stream *stream);
 extern int smartsdr_stream_close(RIG *rig, struct rig_stream *stream);
+extern int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream,
+                                 int timeout_ms);
 extern int smartsdr_stream_hardware_time(RIG *rig, struct rig_stream *stream,
                                          struct rig_stream_time_anchor *now);
 extern void smartsdr_iq_follow_freq(RIG *rig, double freq_hz);
