@@ -506,17 +506,19 @@ static int antenna_slice(const struct smartsdr_priv_data *priv, vfo_t vfo)
 {
     if (vfo == RIG_VFO_TX)
     {
-        return smartsdr_ptt_slice(priv);
+        int tx = smartsdr_ptt_slice(priv);
+        return tx >= 0 ? tx : -RIG_ENAVAIL;
     }
 
     switch (smartsdr_vfo_is_sub(vfo))
     {
     case 0:
-        return priv->slicenum;
+        return smartsdr_main_slice_bound(priv) ? priv->slicenum : -RIG_ENAVAIL;
     case 1:
     {
         int sub = smartsdr_effective_tx_slice(priv);
-        return sub >= 0 && sub != priv->slicenum ? sub : -RIG_ENAVAIL;
+        return sub >= 0 && (!smartsdr_main_slice_bound(priv)
+                            || sub != priv->slicenum) ? sub : -RIG_ENAVAIL;
     }
     default:
         return -RIG_EINVAL;
@@ -641,12 +643,14 @@ int smartsdr_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
     else
     {
         int tx = smartsdr_ptt_slice(priv);
-        int rx = vfo == RIG_VFO_TX ? priv->slicenum : slice;
-        if (priv->slices[rx].in_use)
+        int rx = vfo == RIG_VFO_TX
+                 ? (smartsdr_main_slice_bound(priv) ? priv->slicenum : -1)
+                 : slice;
+        if (rx >= 0 && priv->slices[rx].in_use)
         {
             *ant_rx = reported_antenna(priv, &priv->slices[rx].rxant);
         }
-        if (priv->slices[tx].in_use)
+        if (tx >= 0 && priv->slices[tx].in_use)
         {
             *ant_tx = reported_antenna(priv, &priv->slices[tx].txant);
         }

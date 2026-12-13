@@ -210,6 +210,16 @@ struct rig_caps smartsdr_h_rig_caps =
 #include "smartsdr_caps.h"
 };
 
+/* For an application that receives the radio's IQ stream. The stream needs a
+ * slice and panadapter of its own, so this model never binds another client's
+ * slice: it adopts the slice the radio gives this connection or creates one. */
+struct rig_caps smartsdr_iq_rig_caps =
+{
+    RIG_MODEL(RIG_MODEL_SMARTSDR_IQ),
+    .model_name =     "(Receive IQ)",
+#include "smartsdr_caps.h"
+};
+
 
 /* ************************************************************************* */
 
@@ -257,7 +267,9 @@ int smartsdr_init(RIG *rig)
     }
 
     /* A per-slice model names its slice as surely as the setting does. */
-    priv->slice_explicit = (rs->rig_model != RIG_MODEL_SMARTSDR);
+    priv->slice_explicit = (rs->rig_model != RIG_MODEL_SMARTSDR
+                            && rs->rig_model != RIG_MODEL_SMARTSDR_IQ);
+    priv->own_slice = (rs->rig_model == RIG_MODEL_SMARTSDR_IQ);
 
     pthread_mutex_init(&priv->tcp_mutex, NULL);
     pthread_mutex_init(&priv->stream_lock, NULL);
@@ -294,6 +306,8 @@ int smartsdr_init(RIG *rig)
     /* The slice= setting chooses the slice for this model; A is the default
      * so that the setting can be left out entirely. */
     case RIG_MODEL_SMARTSDR: priv->slicenum = 0; break;
+
+    case RIG_MODEL_SMARTSDR_IQ: priv->slicenum = 0; break;
 
     default:
         rig_debug(RIG_DEBUG_ERR, "%s: unknown rig model=%s\n", __func__,
@@ -350,8 +364,41 @@ static int smartsdr_open_session(RIG *rig)
     /* Pull delayed S|slice / S|display pan lines that follow the R for sub pan. */
     (void)smartsdr_transaction_resp(rig, "ping", resp, sizeof(resp));
 
-    /* RF_frequency can lag the command R-line on loaded radios; retry sync.
-     * Do not loop on slice_pan_id==0 alone (simulators keep pan=0 until prep). */
+    if (!priv->own_slice)
+    {
+        /* RF_frequency can lag the command R-line on loaded radios; retry sync.
+         * Do not loop on slice_pan_id==0 alone (simulators keep pan=0 until prep). */
+        int attempt;
+
+        for (attempt = 0; attempt < 4 && smartsdr_slice_freq(priv) <= 0.0;
+                attempt++)
+        {
+            if (attempt > 0)
+            {
+                hl_usleep(50 * 1000);
+            }
+
+            (void)smartsdr_sync_display_slice_status(rig);
+        }
+    }
+
+    rp->timeout = saved_timeout;
+
+    smartsdr_query_info(rig);
+
+    {
+        /* Slice status has been absorbed by now, so whether the configured
+         * slice exists is known. */
+        int rc = smartsdr_ensure_slice(rig);
+
+        if (rc != RIG_OK)
+        {
+            rp->timeout = saved_timeout;
+            return rc;
+        }
+    }
+
+    if (priv->own_slice)
     {
         int attempt;
 
@@ -371,22 +418,6 @@ static int smartsdr_open_session(RIG *rig)
     {
         rig_debug(RIG_DEBUG_WARN,
                   "%s: slice RF_frequency not in status yet\n", __func__);
-    }
-
-    rp->timeout = saved_timeout;
-
-    smartsdr_query_info(rig);
-
-    {
-        /* Slice status has been absorbed by now, so whether the configured
-         * slice exists is known. */
-        int rc = smartsdr_ensure_slice(rig);
-
-        if (rc != RIG_OK)
-        {
-            rp->timeout = saved_timeout;
-            return rc;
-        }
     }
 
     if (priv->tx_audio_source[0])

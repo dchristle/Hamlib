@@ -37,5 +37,6 @@ extern struct rig_caps smartsdr_e_rig_caps;
 extern struct rig_caps smartsdr_f_rig_caps;
 extern struct rig_caps smartsdr_g_rig_caps;
 extern struct rig_caps smartsdr_h_rig_caps;
+extern struct rig_caps smartsdr_iq_rig_caps;
 
 #endif /* _FLEXRADIO_H */

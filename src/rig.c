@@ -6114,7 +6114,7 @@ int HAMLIB_API rig_set_split_vfo(RIG *rig,
          * status read reported the requested routing. */
         if (routing.split == split && routing.split_vfo == tx_vfo
                 && !(caps->rig_model >= RIG_MODEL_SMARTSDR_A
-                     && caps->rig_model <= RIG_MODEL_SMARTSDR))
+                     && caps->rig_model <= RIG_MODEL_SMARTSDR_IQ))
         {
             rig_debug(RIG_DEBUG_VERBOSE, "%s(%d): split already on, ignoring\n", __func__,
                       __LINE__);

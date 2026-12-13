@@ -60,6 +60,7 @@ extern void smartsdr_props_absorb(struct smartsdr_priv_data *priv, int object,
                                   const char *line);
 extern void smartsdr_slice_props_absorb(struct smartsdr_priv_data *priv, int slice,
                                        const char *line);
+extern void smartsdr_props_clear_slice(struct smartsdr_priv_data *priv);
 
 /* Whether a property is usable: the radio has reported it and, when an expiry
  * is configured, has done so recently enough. */

@@ -63,8 +63,21 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1", priv->slicenum,
-             freq / 1e6);
+    {
+        int slicenum;
+
+        smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv))
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+        slicenum = priv->slicenum;
+        smartsdr_state_unlock(priv);
+
+        snprintf(cmd, sizeof(cmd), "slice tune %d %.6f autopan=1", slicenum,
+                 freq / 1e6);
+    }
     retval = smartsdr_transaction(rig, cmd);
 
     if (retval != RIG_OK)
@@ -75,7 +88,10 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     rig_set_cache_freq(rig, RIG_VFO_A, freq);
 
     smartsdr_state_lock(priv);
-    smartsdr_slice_set_freq(priv, freq);
+    if (smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_slice_set_freq(priv, freq);
+    }
     smartsdr_state_unlock(priv);
 
     smartsdr_iq_follow_freq(rig, (double)freq);
@@ -312,6 +328,7 @@ int smartsdr_tx_prepare(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[64];
+    int slicenum;
     int tx_slice;
     int holds_tx;
     int routed;
@@ -323,9 +340,21 @@ int smartsdr_tx_prepare(RIG *rig)
      * transmit slice set up by someone else is not followed; split_slice
      * pins one. */
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
+    slicenum = priv->slicenum;
     generation = priv->session_gen;
     routed = priv->dax_tx_routed;
     tx_slice = smartsdr_ptt_slice(priv);
+
+    if (tx_slice < 0)
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
 
     holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);
     smartsdr_state_unlock(priv);
@@ -337,7 +366,7 @@ int smartsdr_tx_prepare(RIG *rig)
     if (!routed)
     {
         SNPRINTF(cmd, sizeof(cmd), "dax audio set %d slice=%d tx=1",
-                 priv->slicenum + 1, priv->slicenum);
+                 slicenum + 1, slicenum);
         retval = smartsdr_transaction(rig, cmd);
 
         if (retval != RIG_OK)
@@ -429,6 +458,7 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[64];
     const char *rmode = smartsdr_mode_name(mode);
+    int slicenum;
     int retval;
     ENTERFUNC;
 
@@ -444,7 +474,16 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    snprintf(cmd, sizeof(cmd), "slice set %d mode=%s", priv->slicenum, rmode);
+    smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+    slicenum = priv->slicenum;
+    smartsdr_state_unlock(priv);
+
+    snprintf(cmd, sizeof(cmd), "slice set %d mode=%s", slicenum, rmode);
     retval = smartsdr_transaction(rig, cmd);
 
     if (retval != RIG_OK)
@@ -454,7 +493,7 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     if (width != RIG_PASSBAND_NOCHANGE && width != RIG_PASSBAND_NORMAL)
     {
-        snprintf(cmd, sizeof(cmd), "filt %d 0 %ld", priv->slicenum, (long)width);
+        snprintf(cmd, sizeof(cmd), "filt %d 0 %ld", slicenum, (long)width);
         retval = smartsdr_transaction(rig, cmd);
 
         if (retval != RIG_OK)

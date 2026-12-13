@@ -57,6 +57,16 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
     if (priv->slicenum == slice)
     {
         priv->props[SMARTSDR_P_TX].seen = 0;
+        if (priv->own_slice)
+        {
+            priv->own_slice_bound = 0;
+            priv->slice_pan_id = 0U;
+            priv->slice_waterfall_id = 0U;
+            priv->pan_waterfall_bind_pan_id = 0U;
+            priv->iq_pan_id = 0U;
+            priv->pan_center_hz = 0.0;
+            smartsdr_props_clear_slice(priv);
+        }
     }
     if (priv->opened_slice == slice)
     {
@@ -89,8 +99,9 @@ static void reconcile_tx_owner(struct smartsdr_priv_data *priv, int slice)
             }
         }
     }
-    if (newest == priv->slicenum ||
-            (owner && priv->slices[priv->slicenum].client_handle == owner))
+    if (smartsdr_main_slice_bound(priv)
+            && (newest == priv->slicenum
+                || (owner && priv->slices[priv->slicenum].client_handle == owner)))
     {
         priv->props[SMARTSDR_P_TX].ival = (newest == priv->slicenum);
         priv->props[SMARTSDR_P_TX].seen = 1;
@@ -147,6 +158,18 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
             return;
         }
         priv->slices[slicenum].in_use = 1;
+    }
+
+    v = smartsdr_status_find(line, "pan");
+    if (v)
+    {
+        char *end;
+        unsigned long long pan = strtoull(v, &end, 0);
+        if (end != v && pan <= UINT32_MAX
+                && (*end == ' ' || *end == '\0' || *end == '\r' || *end == '\n'))
+        {
+            priv->slices[slicenum].pan_id = (uint32_t)pan;
+        }
     }
 
     if (smartsdr_status_as_long(smartsdr_status_find(line, "tx"), &l))
@@ -218,7 +241,8 @@ int smartsdr_tx_slice(const struct smartsdr_priv_data *priv)
     /* An explicit configuration wins over whichever slice holds tx=1, for
      * reporting as well as for commands. */
     if (priv->split_slice_override >= 0
-            && priv->split_slice_override < SMARTSDR_MAX_SLICES)
+            && priv->split_slice_override < SMARTSDR_MAX_SLICES
+            && priv->split_slice_override != priv->slicenum)
     {
         return priv->split_slice_override;
     }
@@ -233,7 +257,9 @@ int smartsdr_tx_slice(const struct smartsdr_priv_data *priv)
         }
     }
 
-    if (priv->slices[priv->slicenum].in_use && priv->slices[priv->slicenum].tx_order)
+    if (smartsdr_main_slice_bound(priv)
+            && priv->slices[priv->slicenum].in_use
+            && priv->slices[priv->slicenum].tx_order)
     {
         return priv->slicenum;
     }
@@ -369,7 +395,8 @@ pbwidth_t smartsdr_slice_width(const struct smartsdr_priv_data *priv)
 int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
 {
     if (priv->split_slice_override >= 0
-            && priv->split_slice_override < SMARTSDR_MAX_SLICES)
+            && priv->split_slice_override < SMARTSDR_MAX_SLICES
+            && priv->split_slice_override != priv->slicenum)
     {
         return priv->split_slice_override;
     }
@@ -386,10 +413,27 @@ int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
 }
 
 
+int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv)
+{
+    if (priv->slicenum < 0 || priv->slicenum >= SMARTSDR_MAX_SLICES)
+    {
+        return 0;
+    }
+
+    return !priv->own_slice || priv->own_slice_bound != 0;
+}
+
+
 int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv)
 {
     int split = smartsdr_own_split_slice(priv);
-    return split >= 0 ? split : priv->slicenum;
+
+    if (split >= 0)
+    {
+        return split;
+    }
+
+    return smartsdr_main_slice_bound(priv) ? priv->slicenum : -1;
 }
 
 
@@ -416,15 +460,20 @@ int smartsdr_slice_ptt(const struct smartsdr_priv_data *priv)
 
 int smartsdr_slice_holds_tx(const struct smartsdr_priv_data *priv, int slice)
 {
+    if (slice < 0 || slice >= SMARTSDR_MAX_SLICES)
+    {
+        return 0;
+    }
+
     /* This rig's own slice is tracked in its properties; the others only in
      * the slice table. */
-    if (slice == priv->slicenum && priv->props[SMARTSDR_P_TX].seen)
+    if (slice == priv->slicenum && smartsdr_main_slice_bound(priv)
+            && priv->props[SMARTSDR_P_TX].seen)
     {
         return priv->props[SMARTSDR_P_TX].ival != 0;
     }
 
-    return slice >= 0 && slice < SMARTSDR_MAX_SLICES
-           && priv->slices[slice].tx_order != 0;
+    return priv->slices[slice].tx_order != 0;
 }
 
 
@@ -586,6 +635,11 @@ static int create_split_slice(RIG *rig)
     int retval;
 
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
     created = priv->split_created_slice;
     main_slice = priv->slicenum;
     main_incarnation = priv->slices[main_slice].incarnation;
@@ -719,6 +773,70 @@ int smartsdr_create_split_slice(RIG *rig)
 #define SMARTSDR_NEW_SLICE_ANT   "ANT1"
 #define SMARTSDR_NEW_SLICE_MODE  "USB"
 
+/* The radio gives every new GUI client a slice of its own (slice A, 14.100 MHz,
+ * carrying the transmit flag) as soon as it has said "client gui". Return an
+ * owned slice belonging to this connection, preferring an active non-split
+ * slice and falling back to the lowest-numbered owned non-split slice, or -1.
+ * A slice of another station is never returned. Called with the state lock held. */
+static int own_client_slice(const struct smartsdr_priv_data *priv)
+{
+    int i;
+    int first = -1;
+
+    if (priv->client_handle == 0U)
+    {
+        return -1;
+    }
+
+    for (i = 0; i < SMARTSDR_MAX_SLICES; i++)
+    {
+        if (!priv->slices[i].in_use
+                || priv->slices[i].client_handle != priv->client_handle
+                || i == priv->split_created_slice)
+        {
+            continue;
+        }
+
+        if (priv->slices[i].active)
+        {
+            return i;
+        }
+
+        if (first < 0)
+        {
+            first = i;
+        }
+    }
+
+    return first;
+}
+
+/* Bind priv->slicenum to slice for an own-slice or newly created slice and
+ * discard any slice-scoped state left behind from another slice or session.
+ * Called with the state lock held. */
+static void bind_slice_state(struct smartsdr_priv_data *priv, int slice)
+{
+    priv->slicenum = slice;
+    if (priv->own_slice)
+    {
+        priv->own_slice_bound = 1;
+    }
+    smartsdr_props_clear_slice(priv);
+    if (priv->slices[slice].freq_hz > 0.0)
+    {
+        smartsdr_slice_set_freq(priv, (freq_t)priv->slices[slice].freq_hz);
+    }
+    if (priv->slices[slice].tx_order > 0)
+    {
+        priv->props[SMARTSDR_P_TX].ival = 1;
+        priv->props[SMARTSDR_P_TX].seen = 1;
+        priv->props[SMARTSDR_P_TX].stamp_ms = smartsdr_now_ms();
+    }
+    priv->slice_pan_id = priv->slices[slice].pan_id;
+    priv->slice_waterfall_id = 0U;
+    priv->pan_center_hz = 0.0;
+}
+
 /* Make sure the slice this rig is bound to actually exists. Slices come and go
  * on the radio, and a rig addressing one that is not there accepts every
  * command and does nothing, which is the failure this guards against. */
@@ -727,9 +845,32 @@ int smartsdr_ensure_slice(RIG *rig)
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     int created;
     int in_use;
+    int adopted = -1;
+    int old_slice;
 
     smartsdr_state_lock(priv);
-    in_use = priv->slices[priv->slicenum].in_use;
+    old_slice = priv->slicenum;
+    if (priv->own_slice)
+    {
+        in_use = priv->own_slice_bound
+                 && priv->slicenum >= 0
+                 && priv->slicenum < SMARTSDR_MAX_SLICES
+                 && priv->slices[priv->slicenum].in_use
+                 && priv->client_handle != 0U
+                 && priv->slices[priv->slicenum].client_handle == priv->client_handle;
+        if (!in_use)
+        {
+            adopted = own_client_slice(priv);
+            if (adopted >= 0)
+            {
+                bind_slice_state(priv, adopted);
+            }
+        }
+    }
+    else
+    {
+        in_use = priv->slices[priv->slicenum].in_use;
+    }
     smartsdr_state_unlock(priv);
 
     if (in_use)
@@ -737,10 +878,46 @@ int smartsdr_ensure_slice(RIG *rig)
         return RIG_OK;
     }
 
+    if (priv->own_slice && adopted < 0)
+    {
+        /* A client-gui slice's status may arrive asynchronously after the
+         * initial subscription response (especially when another client's
+         * slices appeared first). Resubscribe and flush once before creating. */
+        char resp[SMARTSDR_RESP_LEN];
+
+        (void)smartsdr_transaction_resp(rig, "sub slice all", resp, sizeof(resp));
+        (void)smartsdr_transaction_resp(rig, "ping", resp, sizeof(resp));
+
+        smartsdr_state_lock(priv);
+        adopted = own_client_slice(priv);
+        if (adopted >= 0)
+        {
+            bind_slice_state(priv, adopted);
+        }
+        smartsdr_state_unlock(priv);
+    }
+
+    if (adopted >= 0)
+    {
+        rig_debug(RIG_DEBUG_VERBOSE, "%s: using the slice the radio gave this client: %c\n",
+                  __func__, 'A' + adopted);
+        (void)smartsdr_sync_display_slice_status(rig);
+        return RIG_OK;
+    }
+
     if (priv->slice_missing_fails)
     {
-        rig_debug(RIG_DEBUG_ERR, "%s: slice %c does not exist on the radio\n",
-                  __func__, 'A' + priv->slicenum);
+        if (priv->own_slice)
+        {
+            rig_debug(RIG_DEBUG_ERR,
+                      "%s: no slice owned by this client exists on the radio\n",
+                      __func__);
+        }
+        else
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: slice %c does not exist on the radio\n",
+                      __func__, 'A' + priv->slicenum);
+        }
         return -RIG_ENAVAIL;
     }
 
@@ -763,15 +940,22 @@ int smartsdr_ensure_slice(RIG *rig)
     priv->opened_slice = created;
     smartsdr_state_unlock(priv);
 
-    if (created == priv->slicenum)
+    if (created == old_slice)
     {
+        if (priv->own_slice)
+        {
+            smartsdr_state_lock(priv);
+            bind_slice_state(priv, created);
+            smartsdr_state_unlock(priv);
+            (void)smartsdr_sync_display_slice_status(rig);
+        }
         return RIG_OK;
     }
 
     /* The radio chooses the index; it cannot be asked for one. Taking a
      * different slice than the one that was named would quietly control the
      * wrong receiver, so that is only acceptable when no slice was named. */
-    if (priv->slice_explicit)
+    if (priv->slice_explicit && !priv->own_slice)
     {
         (void)remove_owned_slice(rig, &priv->opened_slice);
         rig_debug(RIG_DEBUG_ERR,
@@ -783,8 +967,14 @@ int smartsdr_ensure_slice(RIG *rig)
     rig_debug(RIG_DEBUG_WARN, "%s: no slice was named, using %c\n", __func__,
               'A' + created);
     smartsdr_state_lock(priv);
-    priv->slicenum = created;
+    bind_slice_state(priv, created);
     smartsdr_state_unlock(priv);
+
+    /* Status lines for the new slice may have arrived while this rig still
+     * pointed at another index. Subscribing to the bound slice and pans again
+     * refreshes its properties and panadapter without inheriting another
+     * client's state. */
+    (void)smartsdr_sync_display_slice_status(rig);
     return RIG_OK;
 }
 
@@ -891,18 +1081,32 @@ static int set_split(RIG *rig, split_t split)
 
     if (split == RIG_SPLIT_OFF)
     {
-        snprintf(cmd, sizeof(cmd), "slice set %d tx=1", priv->slicenum);
+        int main_slice;
+
+        smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv))
+        {
+            smartsdr_state_unlock(priv);
+            return -RIG_ENAVAIL;
+        }
+        main_slice = priv->slicenum;
+        smartsdr_state_unlock(priv);
+
+        snprintf(cmd, sizeof(cmd), "slice set %d tx=1", main_slice);
         retval = smartsdr_transaction_resp(rig, cmd, NULL, 0);
         if (retval != RIG_OK)
         {
             return retval;
         }
         smartsdr_state_lock(priv);
-        if (!priv->slices[priv->slicenum].client_handle)
+        if (smartsdr_main_slice_bound(priv) && priv->slicenum == main_slice)
         {
-            priv->slices[priv->slicenum].client_handle = priv->client_handle;
+            if (!priv->slices[main_slice].client_handle)
+            {
+                priv->slices[main_slice].client_handle = priv->client_handle;
+            }
+            note_tx_slice(priv, main_slice);
         }
-        note_tx_slice(priv, priv->slicenum);
         priv->split_tx_slice = -1;
         smartsdr_state_unlock(priv);
         return remove_owned_slice(rig, &priv->split_created_slice);
@@ -963,7 +1167,14 @@ int smartsdr_set_vfo(RIG *rig, vfo_t vfo)
     }
     else
     {
+        smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv))
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
         slice = priv->slicenum;
+        smartsdr_state_unlock(priv);
     }
 
     /* active= marks the slice the radio considers selected, and like tx= the
@@ -1100,6 +1311,11 @@ int smartsdr_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
     }
 
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
     mine = smartsdr_slice_freq(priv);
     smartsdr_state_unlock(priv);
 

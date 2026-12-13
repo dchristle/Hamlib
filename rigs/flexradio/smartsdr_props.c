@@ -204,12 +204,27 @@ static const struct
 static struct smartsdr_prop_value *slice_prop(struct smartsdr_priv_data *priv,
                                              int slice, int idx)
 {
+    if (idx < 0 || idx >= SMARTSDR_PROP_COUNT)
+    {
+        return NULL;
+    }
+
+    if (smartsdr_props[idx].object != SMARTSDR_OBJ_SLICE)
+    {
+        return &priv->props[idx];
+    }
+
     switch (idx)
     {
     case SMARTSDR_P_RXANT:       return &priv->slices[slice].rxant;
     case SMARTSDR_P_TXANT:       return &priv->slices[slice].txant;
     case SMARTSDR_P_TX_ANT_LIST: return &priv->slices[slice].tx_ant_list;
-    default:                     return slice == priv->slicenum ? &priv->props[idx] : NULL;
+    default:
+        if (priv->own_slice && !priv->own_slice_bound)
+        {
+            return NULL;
+        }
+        return slice == priv->slicenum ? &priv->props[idx] : NULL;
     }
 }
 
@@ -311,12 +326,31 @@ void smartsdr_slice_props_absorb(struct smartsdr_priv_data *priv, int slice,
 }
 
 
+void smartsdr_props_clear_slice(struct smartsdr_priv_data *priv)
+{
+    int i;
+
+    if (priv == NULL)
+    {
+        return;
+    }
+
+    for (i = 0; i < SMARTSDR_PROP_COUNT; i++)
+    {
+        if (smartsdr_props[i].object == SMARTSDR_OBJ_SLICE)
+        {
+            memset(&priv->props[i], 0, sizeof(priv->props[i]));
+        }
+    }
+}
+
+
 /* A property is usable once the radio has reported it and, when an expiry is
  * configured, has done so recently enough. */
 int smartsdr_value_valid(const struct smartsdr_priv_data *priv,
                          const struct smartsdr_prop_value *prop)
 {
-    if (!prop->seen)
+    if (prop == NULL || !prop->seen)
     {
         return 0;
     }
@@ -401,9 +435,21 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[160];
+    int slicenum;
     int retval;
 
-    if (smartsdr_prop_build_set_cmd(idx, priv->slicenum, value, cmd,
+    smartsdr_state_lock(priv);
+    if (idx >= 0 && idx < SMARTSDR_PROP_COUNT
+            && smartsdr_props[idx].object == SMARTSDR_OBJ_SLICE
+            && priv->own_slice && !priv->own_slice_bound)
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
+    slicenum = priv->slicenum;
+    smartsdr_state_unlock(priv);
+
+    if (smartsdr_prop_build_set_cmd(idx, slicenum, value, cmd,
                                     sizeof(cmd)) < 0)
     {
         rig_debug(RIG_DEBUG_ERR, "%s: no command for property %d\n", __func__,
@@ -417,21 +463,24 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
     {
         smartsdr_state_lock(priv);
 
-        struct smartsdr_prop_value *prop = slice_prop(priv, priv->slicenum, idx);
-        if (smartsdr_props[idx].is_string)
+        struct smartsdr_prop_value *prop = slice_prop(priv, slicenum, idx);
+        if (prop)
         {
-            strncpy(prop->sval, value,
-                    sizeof(prop->sval) - 1);
-            prop->sval[sizeof(prop->sval) - 1] = '\0';
-        }
-        else
-        {
-            prop->dval = strtod(value, NULL);
-            prop->ival = (int)prop->dval;
-        }
+            if (smartsdr_props[idx].is_string)
+            {
+                strncpy(prop->sval, value,
+                        sizeof(prop->sval) - 1);
+                prop->sval[sizeof(prop->sval) - 1] = '\0';
+            }
+            else
+            {
+                prop->dval = strtod(value, NULL);
+                prop->ival = (int)prop->dval;
+            }
 
-        prop->seen = 1;
-        prop->stamp_ms = smartsdr_now_ms();
+            prop->seen = 1;
+            prop->stamp_ms = smartsdr_now_ms();
+        }
         smartsdr_state_unlock(priv);
     }
 

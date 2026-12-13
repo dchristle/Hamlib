@@ -75,6 +75,8 @@ struct smartsdr_stream_state
     pthread_t thread;                   /* RX or TX data thread */
     HAMLIB_ATOMIC int running;          /* Thread run flag */
     uint32_t vita_stream_id;            /* Radio-assigned VITA-49 stream ID */
+    int slice_num;                      /* Bound slice index at open */
+    uint64_t slice_incarnation;         /* Slice incarnation at open */
     int dax_channel;                    /* DAX channel (1-8) */
     uint32_t pan_id;                    /* Panadapter ID (DAXIQ only) */
     int pan_created_by_us;              /* 1 if we created the panadapter */
@@ -185,6 +187,7 @@ struct smartsdr_slice_info
     uint8_t active;
     uint8_t mode_seen;
     uint32_t client_handle; /* station owning this slice, zero until reported */
+    uint32_t pan_id;        /* panadapter the slice is on, zero until reported */
     uint64_t tx_order;      /* sequence of last TX selection, zero when deselected */
     double  freq_hz;
     rmode_t mode;
@@ -219,6 +222,8 @@ struct smartsdr_priv_data
     int split_tx_slice;                 /* TX slice selected for split, else -1 */
     int opened_slice;                   /* slice we created at open, else -1 */
     uint8_t slice_explicit;             /* the slice was named, not defaulted */
+    uint8_t own_slice;                  /* model: bind only a slice owned by this client */
+    uint8_t own_slice_bound;            /* own_slice has bound its station-owned slice */
     uint8_t slice_missing_fails;        /* config: fail open instead of creating */
     uint8_t tx_dax_enabled;             /* we switched the TX source to DAX */
     uint8_t dax_tx_routed;              /* this slice's DAX audio is routed to

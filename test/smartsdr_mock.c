@@ -90,8 +90,15 @@ static void mock_send(struct smartsdr_mock *m, const char *text)
 static void mock_send_status(struct smartsdr_mock *m, const char *body)
 {
     char line[SMARTSDR_MOCK_LINE_LEN + 64];
+    char handle[16];
 
-    snprintf(line, sizeof(line), "S%s|%s\n", SMARTSDR_MOCK_HANDLE, body);
+    pthread_mutex_lock(&m->lock);
+    strncpy(handle, m->handle[0] ? m->handle : SMARTSDR_MOCK_HANDLE,
+            sizeof(handle) - 1);
+    handle[sizeof(handle) - 1] = '\0';
+    pthread_mutex_unlock(&m->lock);
+
+    snprintf(line, sizeof(line), "S%s|%s\n", handle, body);
     mock_send(m, line);
 }
 
@@ -590,6 +597,47 @@ static void mock_record_command(struct smartsdr_mock *m, const char *cmd)
 }
 
 
+static void mock_flush_status(struct smartsdr_mock *m);
+
+static void mock_emit_cmd_status(struct smartsdr_mock *m, const char *cmd,
+                                 int after_reply)
+{
+    char lines[SMARTSDR_MOCK_MAX_CMD_STATUS][SMARTSDR_MOCK_LINE_LEN];
+    int count = 0;
+    int i;
+
+    pthread_mutex_lock(&m->lock);
+
+    for (i = 0; i < m->cmd_status_count; i++)
+    {
+        struct smartsdr_mock_cmd_status *r = &m->cmd_status[i];
+        size_t n = strlen(r->prefix);
+
+        if (r->after_reply != after_reply)
+        {
+            continue;
+        }
+
+        if (strncmp(cmd, r->prefix, n) == 0)
+        {
+            r->hits++;
+            if (r->min_hit == 0 || r->hits >= r->min_hit)
+            {
+                memcpy(lines[count], r->line, sizeof(lines[0]));
+                count++;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&m->lock);
+
+    for (i = 0; i < count; i++)
+    {
+        mock_send_status(m, lines[i]);
+    }
+}
+
+
 /* Answer one "C<seq>|<command>" line. */
 static void mock_handle_command(struct smartsdr_mock *m, const char *line)
 {
@@ -620,6 +668,10 @@ static void mock_handle_command(struct smartsdr_mock *m, const char *line)
         return;
     }
 
+    /* Deliver any test-queued status lines before the R-line so a subsequent
+     * ping acts as a deterministic synchronization barrier. */
+    mock_flush_status(m);
+
     /* Subscribing to slices is answered with the slice status the radio would
      * push, before the R-line, as the radio sends it. */
     if (strncmp(cmd, "sub slice", 9) == 0)
@@ -640,6 +692,8 @@ static void mock_handle_command(struct smartsdr_mock *m, const char *line)
             pthread_mutex_unlock(&m->lock);
         }
     }
+
+    mock_emit_cmd_status(m, cmd, 0);
 
     if (strncmp(cmd, "client udpport ", 15) == 0)
     {
@@ -711,6 +765,7 @@ static void mock_handle_command(struct smartsdr_mock *m, const char *line)
     }
 
     mock_send(m, reply);
+    mock_emit_cmd_status(m, cmd, 1);
 }
 
 
@@ -753,7 +808,9 @@ static void mock_accept(struct smartsdr_mock *m)
         return;
     }
 
+    pthread_mutex_lock(&m->lock);
     m->connections++;
+    pthread_mutex_unlock(&m->lock);
 
     /* A radio that is up but not accepting sessions: the connection is taken
      * and dropped, which is what the client sees while the radio is busy. */
@@ -771,9 +828,21 @@ static void mock_accept(struct smartsdr_mock *m)
     m->client_fd = fd;
 
     /* The banner the radio sends unsolicited the moment a client connects. */
-    mock_send(m, "V1.4.0.0\n");
-    mock_send(m, "H" SMARTSDR_MOCK_HANDLE "\n");
-    mock_send(m, "M10000001|Client connected from IP 127.0.0.1\n");
+    {
+        char handle[16];
+        char banner[32];
+
+        pthread_mutex_lock(&m->lock);
+        strncpy(handle, m->handle[0] ? m->handle : SMARTSDR_MOCK_HANDLE,
+                sizeof(handle) - 1);
+        handle[sizeof(handle) - 1] = '\0';
+        pthread_mutex_unlock(&m->lock);
+
+        snprintf(banner, sizeof(banner), "H%s\n", handle);
+        mock_send(m, "V1.4.0.0\n");
+        mock_send(m, banner);
+        mock_send(m, "M10000001|Client connected from IP 127.0.0.1\n");
+    }
 }
 
 
@@ -800,6 +869,20 @@ static void *mock_run(void *arg)
         int maxfd = m->listen_fd;
         int udp_fd;
 
+        int drop;
+
+        pthread_mutex_lock(&m->lock);
+        drop = m->drop_client;
+        m->drop_client = 0;
+        udp_fd = m->udp_fd;
+        pthread_mutex_unlock(&m->lock);
+
+        if (drop)
+        {
+            mock_drop_client(m);
+            asm_len = 0;
+        }
+
         FD_ZERO(&r);
         FD_SET(m->listen_fd, &r);
 
@@ -812,10 +895,6 @@ static void *mock_run(void *arg)
                 maxfd = m->client_fd;
             }
         }
-
-        pthread_mutex_lock(&m->lock);
-        udp_fd = m->udp_fd;
-        pthread_mutex_unlock(&m->lock);
 
         if (udp_fd >= 0)
         {
@@ -1002,6 +1081,7 @@ void smartsdr_mock_start(struct smartsdr_mock *m)
     mock_udp_open(m);
     pthread_mutex_init(&m->lock, NULL);
 
+    strncpy(m->handle, SMARTSDR_MOCK_HANDLE, sizeof(m->handle) - 1);
     strncpy(m->slice_status, smartsdr_mock_default_slice,
             sizeof(m->slice_status) - 1);
 
@@ -1120,6 +1200,64 @@ void smartsdr_mock_push_status(struct smartsdr_mock *m, const char *line)
     }
 
     pthread_mutex_unlock(&m->lock);
+}
+
+
+void smartsdr_mock_on_cmd_status(struct smartsdr_mock *m, const char *prefix,
+                                 const char *line, int after_reply,
+                                 int min_hit)
+{
+    pthread_mutex_lock(&m->lock);
+
+    if (m->cmd_status_count < SMARTSDR_MOCK_MAX_CMD_STATUS)
+    {
+        struct smartsdr_mock_cmd_status *r =
+            &m->cmd_status[m->cmd_status_count++];
+
+        memset(r, 0, sizeof(*r));
+        strncpy(r->prefix, prefix, sizeof(r->prefix) - 1);
+        strncpy(r->line, line, sizeof(r->line) - 1);
+        r->after_reply = after_reply ? 1 : 0;
+        r->min_hit = min_hit;
+    }
+
+    pthread_mutex_unlock(&m->lock);
+}
+
+
+void smartsdr_mock_clear_cmd_status(struct smartsdr_mock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    m->cmd_status_count = 0;
+    pthread_mutex_unlock(&m->lock);
+}
+
+
+void smartsdr_mock_set_handle(struct smartsdr_mock *m, const char *hex)
+{
+    pthread_mutex_lock(&m->lock);
+    strncpy(m->handle, hex, sizeof(m->handle) - 1);
+    m->handle[sizeof(m->handle) - 1] = '\0';
+    pthread_mutex_unlock(&m->lock);
+}
+
+
+void smartsdr_mock_disconnect(struct smartsdr_mock *m)
+{
+    pthread_mutex_lock(&m->lock);
+    m->drop_client = 1;
+    pthread_mutex_unlock(&m->lock);
+}
+
+
+int smartsdr_mock_connections(struct smartsdr_mock *m)
+{
+    int n;
+
+    pthread_mutex_lock(&m->lock);
+    n = m->connections;
+    pthread_mutex_unlock(&m->lock);
+    return n;
 }
 
 
