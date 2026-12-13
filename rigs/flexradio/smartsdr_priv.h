@@ -105,6 +105,13 @@ struct smartsdr_stream_state
     /* TX: an SOB keyed PTT that no EOB has released yet. Written by the TX
      * thread; close reads it only after joining that thread. */
     int tx_ptt_keyed;
+    /* TX drain ownership, guarded by stream->ringbuf.lock: RIG_OK when idle,
+     * -RIG_ETIMEOUT while the TX worker owns dequeued audio not yet passed to
+     * sendto(), or -RIG_EIO after a fatal sendto() failure. */
+    int tx_dispatch_status;
+    int tx_draining;
+    int tx_target_pending;
+    int tx_thread_exited;
 };
 
 

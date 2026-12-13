@@ -104,11 +104,18 @@ static int smartsdr_stream_ptt(struct smartsdr_stream_state *ss, ptt_t ptt)
  *
  * Returns 0 when the stream stopped during the wait. The target is then
  * abandoned: a burst cancelled before its start must not key the radio. */
+static int smartsdr_tx_stopped(struct smartsdr_stream_state *ss);
+
 static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
                                     struct rig_stream *stream,
                                     const struct rig_stream_tx_target *tgt)
 {
     struct smartsdr_priv_data *priv = STATE(ss->rig)->priv;
+
+    if (smartsdr_tx_stopped(ss))
+    {
+        return 0;
+    }
 
     /* A scheduled burst readies the transmitter while it waits, so that at
      * its start keying is only xmit 1. A failure here is left for the keying
@@ -118,6 +125,12 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
     {
         if (!smartsdr_lock_stream_session(priv, ss))
         {
+            return 0;
+        }
+
+        if (smartsdr_tx_stopped(ss))
+        {
+            pthread_mutex_unlock(&priv->stream_session_mutex);
             return 0;
         }
 
@@ -170,6 +183,11 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_SOB))
     {
+        if (smartsdr_tx_stopped(ss))
+        {
+            return 0;
+        }
+
         if (smartsdr_stream_ptt(ss, RIG_PTT_ON) == RIG_OK)
         {
             ss->tx_ptt_keyed = 1;
@@ -178,11 +196,128 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_EOB))
     {
-        smartsdr_stream_ptt(ss, RIG_PTT_OFF);
+        int ptt_rc = smartsdr_stream_ptt(ss, RIG_PTT_OFF);
+
+        if (ptt_rc != RIG_OK)
+        {
+            unsigned reason;
+
+            smartsdr_state_lock(priv);
+            if (priv->session_lost || priv->session_gen != ss->session_gen)
+            {
+                reason = priv->session_lost_reason;
+            }
+            else
+            {
+                reason = ptt_rc == -RIG_ETIMEOUT
+                         ? RIG_COMM_REASON_LINK_TIMEOUT
+                         : ptt_rc == -RIG_EIO
+                           ? RIG_COMM_REASON_SOCKET_ERROR
+                           : RIG_COMM_REASON_NONE;
+            }
+            smartsdr_state_unlock(priv);
+
+            rig_debug(RIG_DEBUG_ERR, "%s: EOB PTT release failed: %s\n",
+                      __func__, rigerror(ptt_rc));
+            /* Keep ss->tx_ptt_keyed intact so close can retry unkeying while
+             * this session is still current, and fail the stream so drain
+             * never reports success after a rejected unkey. */
+            stream_mark_failed(stream, reason);
+            return 0;
+        }
+
         ss->tx_ptt_keyed = 0;
     }
 
     return 1;
+}
+
+
+static void smartsdr_stream_cancel(struct rig_stream *stream)
+{
+    struct smartsdr_stream_state *ss =
+        (struct smartsdr_stream_state *)stream->backend_priv;
+
+    if (ss)
+    {
+        ss->running = 0;
+    }
+}
+
+
+static int smartsdr_tx_stopped(struct smartsdr_stream_state *ss)
+{
+    struct rig_stream_ringbuf *rb = &ss->stream->ringbuf;
+    int stopped;
+
+    pthread_mutex_lock(&rb->lock);
+    stopped = !ss->running || rb->closing || rb->failed;
+    pthread_mutex_unlock(&rb->lock);
+    return stopped;
+}
+
+
+/* Atomically pop the next due/upcoming TX target and mark it pending under
+ * stream->ringbuf.lock so drain cannot observe an empty queue before the
+ * worker finishes applying the target (e.g. EOB unkey). */
+static int smartsdr_tx_pop_target(struct smartsdr_stream_state *ss,
+                                  struct rig_stream *stream,
+                                  uint64_t up_to_index)
+{
+    int popped;
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    popped = stream_pop_tx_target_locked(stream, up_to_index, &ss->tx_next);
+    if (popped)
+    {
+        ss->tx_target_pending = 1;
+    }
+    pthread_mutex_unlock(&stream->ringbuf.lock);
+
+    if (popped)
+    {
+        ss->tx_next_valid = 1;
+    }
+
+    return popped;
+}
+
+
+/* Apply any queued burst targets already reached by ss->tx_consumed.
+ * Returns 0 when the stream is stopping, 1 otherwise. */
+static int smartsdr_tx_service_due_targets(struct smartsdr_stream_state *ss,
+                                           struct rig_stream *stream)
+{
+    for (;;)
+    {
+        if (!ss->tx_next_valid
+                && !smartsdr_tx_pop_target(ss, stream, ss->tx_consumed))
+        {
+            return 1;
+        }
+
+        if (ss->tx_next.sample_index > ss->tx_consumed)
+        {
+            return 1;
+        }
+
+        /* While paused, finish an EOB for samples already sent, but do not
+         * key a subsequent burst until resumed. */
+        if (stream->paused && (ss->tx_next.flags & RIG_STREAM_TIME_FLAG_SOB))
+        {
+            return 1;
+        }
+
+        if (!smartsdr_tx_apply_target(ss, stream, &ss->tx_next))
+        {
+            return 0;
+        }
+
+        ss->tx_next_valid = 0;
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        ss->tx_target_pending = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+    }
 }
 
 
@@ -197,15 +332,11 @@ static size_t smartsdr_tx_service_targets(struct smartsdr_stream_state *ss,
 {
     for (;;)
     {
-        if (!ss->tx_next_valid)
+        if (!ss->tx_next_valid
+                && !smartsdr_tx_pop_target(ss, stream,
+                                           ss->tx_consumed + max_pairs))
         {
-            if (!rig_stream_pop_tx_target(stream, ss->tx_consumed + max_pairs,
-                                          &ss->tx_next))
-            {
-                return max_pairs;
-            }
-
-            ss->tx_next_valid = 1;
+            return max_pairs;
         }
 
         if (ss->tx_next.sample_index > ss->tx_consumed)
@@ -219,6 +350,9 @@ static size_t smartsdr_tx_service_targets(struct smartsdr_stream_state *ss,
         }
 
         ss->tx_next_valid = 0;
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        ss->tx_target_pending = 0;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 }
 
@@ -228,11 +362,9 @@ static size_t smartsdr_tx_service_targets(struct smartsdr_stream_state *ss,
 static size_t smartsdr_tx_recut(struct smartsdr_stream_state *ss,
                                 struct rig_stream *stream, size_t send_pairs)
 {
-    if (!ss->tx_next_valid
-            && rig_stream_pop_tx_target(stream, ss->tx_consumed + send_pairs,
-                                        &ss->tx_next))
+    if (!ss->tx_next_valid)
     {
-        ss->tx_next_valid = 1;
+        (void)smartsdr_tx_pop_target(ss, stream, ss->tx_consumed + send_pairs);
     }
 
     if (ss->tx_next_valid
@@ -1566,6 +1698,9 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
     if (!is_rx && retval == RIG_OK)
     {
         ss->running = 1;
+        stream->backend_priv = ss;
+        stream->cancel = smartsdr_stream_cancel;
+
         if (pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss) == 0)
         {
             priv->tx_stream = ss;
@@ -1573,6 +1708,8 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
         else
         {
             ss->running = 0;
+            stream->cancel = NULL;
+            stream->backend_priv = NULL;
             retval = -RIG_EINTERNAL;
         }
     }
@@ -1664,6 +1801,76 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
     return retval;
 }
 
+int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+{
+    struct smartsdr_priv_data *priv =
+        (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_stream_state *ss =
+        (struct smartsdr_stream_state *)stream->backend_priv;
+
+    if (ss && stream_type_is_tx(stream->type))
+    {
+        int64_t deadline = timeout_ms >= 0 ? smartsdr_now_ms() + timeout_ms : 0;
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        if (stream->ringbuf.count > 0 || ss->tx_dispatch_status == -RIG_ETIMEOUT
+                || stream->tx_target_count > 0 || ss->tx_target_pending)
+        {
+            ss->tx_draining = 1;
+            stream->tx_target_wake = 1;
+            pthread_cond_broadcast(&stream->ringbuf.data_available);
+        }
+        pthread_mutex_unlock(&stream->ringbuf.lock);
+
+        for (;;)
+        {
+            int ended;
+            unsigned ended_reason = RIG_COMM_REASON_NONE;
+            int ret;
+            int done;
+
+            smartsdr_state_lock(priv);
+            ended = (priv->session_lost || priv->session_gen != ss->session_gen);
+            ended_reason = priv->session_lost_reason;
+            smartsdr_state_unlock(priv);
+
+            if (ended)
+            {
+                stream_mark_failed(stream, ended_reason);
+                return -RIG_EIO;
+            }
+
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            ret = stream->ringbuf.closing ? -RIG_ENAVAIL
+                  : stream->ringbuf.failed ? -RIG_EIO
+                  : (ss->tx_dispatch_status != RIG_OK
+                     && ss->tx_dispatch_status != -RIG_ETIMEOUT)
+                    ? ss->tx_dispatch_status : RIG_OK;
+            done = (ret == RIG_OK
+                    && ss->tx_dispatch_status == RIG_OK
+                    && stream->ringbuf.count == 0
+                    && stream->tx_target_count == 0
+                    && !ss->tx_target_pending);
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+
+            if (ret != RIG_OK || done)
+            {
+                return ret;
+            }
+
+            if (timeout_ms >= 0 && smartsdr_now_ms() >= deadline)
+            {
+                return -RIG_ETIMEOUT;
+            }
+
+            hl_usleep(1000);
+        }
+    }
+
+    return stream_drain_ring(stream, timeout_ms, NULL);
+}
+
+
 int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -1742,6 +1949,10 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
             priv->tx_stream = NULL;
         }
         pthread_mutex_unlock(&priv->stream_lock);
+
+        pthread_mutex_lock(&stream->ringbuf.lock);
+        stream->cancel = NULL;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
     smartsdr_stream_release_udp(rig);
@@ -2784,8 +2995,8 @@ static void smartsdr_fail_stream(struct smartsdr_stream_state *ss,
 {
     if (ss && ss->session_gen == generation)
     {
-        ss->running = 0;
         stream_mark_failed(ss->stream, reason);
+        ss->running = 0;
     }
 }
 
@@ -2926,6 +3137,119 @@ static void *smartsdr_dispatch_thread(void *arg)
 /* TX thread: reads ring buffer, builds VITA-49, sends to radio        */
 /* ------------------------------------------------------------------ */
 
+#define SMARTSDR_TX_SEND_RETRY_MS   500
+#define SMARTSDR_TX_SEND_BACKOFF_US 2000
+
+/* Submit one TX VITA-49 packet to the UDP socket. For accepted audio frames
+ * (has_audio != 0), transient socket errors (EINTR/EAGAIN/EWOULDBLOCK/ENOBUFS)
+ * share a monotonic SMARTSDR_TX_SEND_RETRY_MS retry budget (with immediate
+ * retry on EINTR and backoff on queue-full errors) rather than discarding
+ * audio and reporting a successful drain; persistent failure returns -RIG_EIO.
+ * The budget bounds retry iterations, not blocking inside stream_session_mutex
+ * or the underlying OS sendto() call. */
+static int smartsdr_tx_send_packet(struct smartsdr_priv_data *priv,
+                                   struct smartsdr_stream_state *ss,
+                                   const uint8_t *pkt_buf, int pkt_len,
+                                   int has_audio, unsigned *fail_reason)
+{
+    int64_t deadline = 0;
+
+    if (fail_reason != NULL)
+    {
+        *fail_reason = RIG_COMM_REASON_SOCKET_ERROR;
+    }
+
+    for (;;)
+    {
+        int transient = 0;
+        int is_eintr = 0;
+
+        if (smartsdr_tx_stopped(ss))
+        {
+            return -RIG_ENAVAIL;
+        }
+
+        if (!smartsdr_lock_stream_session(priv, ss))
+        {
+            if (fail_reason != NULL)
+            {
+                smartsdr_state_lock(priv);
+                *fail_reason = priv->session_lost_reason;
+                smartsdr_state_unlock(priv);
+            }
+            return -RIG_EIO;
+        }
+
+        /* Recheck cancellation after acquiring stream_session_mutex (obeying
+         * stream_session_mutex -> ringbuf.lock) so teardown that began while
+         * we waited on a control transaction drops the unsent packet. */
+        if (smartsdr_tx_stopped(ss))
+        {
+            pthread_mutex_unlock(&priv->stream_session_mutex);
+            return -RIG_ENAVAIL;
+        }
+
+        if (sendto(priv->udp_sock, (char *)pkt_buf, pkt_len, 0,
+                   (struct sockaddr *)&priv->radio_udp_addr,
+                   sizeof(priv->radio_udp_addr)) >= 0)
+        {
+            pthread_mutex_unlock(&priv->stream_session_mutex);
+            return RIG_OK;
+        }
+
+#ifdef _WIN32
+        {
+            int err = WSAGetLastError();
+            is_eintr = (err == WSAEINTR);
+            transient = is_eintr || err == WSAEWOULDBLOCK || err == WSAENOBUFS;
+            rig_debug(RIG_DEBUG_WARN, "%s: TX sendto failed: WSA error %d\n",
+                      __func__, err);
+        }
+#else
+        {
+            int err = errno;
+            is_eintr = (err == EINTR);
+            transient = is_eintr || err == EAGAIN || err == EWOULDBLOCK
+                        || err == ENOBUFS;
+            rig_debug(RIG_DEBUG_WARN, "%s: TX sendto failed: %s\n",
+                      __func__, strerror(err));
+        }
+#endif
+        pthread_mutex_unlock(&priv->stream_session_mutex);
+
+        if (!transient)
+        {
+            return -RIG_EIO;
+        }
+
+        if (!has_audio)
+        {
+            return RIG_OK;
+        }
+
+        if (deadline == 0)
+        {
+            deadline = smartsdr_now_ms() + SMARTSDR_TX_SEND_RETRY_MS;
+        }
+
+        if (smartsdr_tx_stopped(ss))
+        {
+            return -RIG_ENAVAIL;
+        }
+
+        if (smartsdr_now_ms() >= deadline)
+        {
+            return -RIG_EIO;
+        }
+
+        if (!is_eintr)
+        {
+            hl_usleep(SMARTSDR_TX_SEND_BACKOFF_US);
+        }
+    }
+}
+
+
 static void *smartsdr_tx_thread(void *arg)
 {
     struct smartsdr_stream_state *ss = (struct smartsdr_stream_state *)arg;
@@ -2955,7 +3279,10 @@ static void *smartsdr_tx_thread(void *arg)
         rig_debug(RIG_DEBUG_ERR,
                   "%s: invalid sample_rate %d; TX thread not starting\n",
                   __func__, stream->backend_config.sample_rate);
+        pthread_mutex_lock(&stream->ringbuf.lock);
         ss->running = 0;
+        ss->tx_thread_exited = 1;
+        pthread_mutex_unlock(&stream->ringbuf.lock);
         return NULL;
     }
 
@@ -2975,7 +3302,7 @@ static void *smartsdr_tx_thread(void *arg)
      * frames so the consumed-pair count stays exact (no truncation drift). */
     size_t tx_partial_bytes = 0;
 
-    while (ss->running)
+    while (!smartsdr_tx_stopped(ss))
     {
         if (stream->paused)
         {
@@ -3002,6 +3329,8 @@ static void *smartsdr_tx_thread(void *arg)
          * The bounded wait still emits silence when nothing arrives, which
          * keeps the radio's DAX play-out alive while PTT is held. */
         size_t got = 0;
+        int draining = 0;
+        int send_rc;
         /* Waiting one frame period is too tight -- the application produces a
          * frame every frame period, so an equal wait races it and pads with
          * silence that was merely late. This is generous enough that only a
@@ -3015,10 +3344,21 @@ static void *smartsdr_tx_thread(void *arg)
          * straight from a wait would send the first frame of a burst that
          * arrived during it before its SOB keyed the radio. */
         size_t avail = stream_tx_wait_available(stream, wait_ms);
+
+        if (smartsdr_tx_stopped(ss))
+        {
+            break;
+        }
+
+        if (stream->paused)
+        {
+            continue;
+        }
+
         size_t send_pairs = smartsdr_tx_service_targets(
                                 ss, stream, SMARTSDR_TX_STEREO_PAIRS);
 
-        if (send_pairs == 0)
+        if (send_pairs == 0 || smartsdr_tx_stopped(ss))
         {
             break;
         }
@@ -3026,12 +3366,32 @@ static void *smartsdr_tx_thread(void *arg)
         size_t send_bytes = smartsdr_tx_send_bytes(send_pairs, pair_bytes,
             tx_partial_bytes, frame_bytes);
 
-        while (got < send_bytes && avail > 0 && ss->running)
+        while (got < send_bytes && avail > 0 && !smartsdr_tx_stopped(ss))
         {
             size_t want = send_bytes - got;
-            size_t n = stream_ringbuf_read(&stream->ringbuf,
-                                           (uint8_t *)sample_buf + got,
-                                           want < avail ? want : avail, 0);
+            size_t take = want < avail ? want : avail;
+            size_t n;
+            size_t rem;
+
+            /* Claim ownership of dequeued bytes under rb->lock so drain sees
+             * them either in the ring or owned by this worker, with no gap. */
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            if (!ss->running || stream->ringbuf.closing
+                    || stream->ringbuf.failed)
+            {
+                pthread_mutex_unlock(&stream->ringbuf.lock);
+                break;
+            }
+            n = stream_ringbuf_consume_locked(&stream->ringbuf,
+                                              (unsigned char *)sample_buf + got,
+                                              take);
+            if (n > 0 && ss->tx_dispatch_status == RIG_OK)
+            {
+                ss->tx_dispatch_status = -RIG_ETIMEOUT;
+            }
+            draining = ss->tx_draining;
+            rem = stream->ringbuf.count;
+            pthread_mutex_unlock(&stream->ringbuf.lock);
 
             if (n == 0)
             {
@@ -3043,6 +3403,11 @@ static void *smartsdr_tx_thread(void *arg)
 
             if (avail == 0 && got < send_bytes)
             {
+                if (draining && rem == 0)
+                {
+                    break;
+                }
+
                 avail = stream_tx_wait_available(stream, wait_ms);
 
                 if (avail > 0)
@@ -3054,6 +3419,35 @@ static void *smartsdr_tx_thread(void *arg)
 
                     send_bytes = cut > got ? cut : got;
                 }
+            }
+        }
+
+        if (smartsdr_tx_stopped(ss))
+        {
+            break;
+        }
+
+        if (got == 0)
+        {
+            int woke_for_drain;
+            int paused;
+
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            paused = stream->ringbuf.paused || stream->paused;
+            woke_for_drain = ss->tx_draining && stream->ringbuf.count == 0;
+            if (woke_for_drain)
+            {
+                ss->tx_draining = 0;
+                if (stream->tx_target_count == 0)
+                {
+                    stream->tx_target_wake = 0;
+                }
+            }
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+
+            if (woke_for_drain || paused)
+            {
+                continue;
             }
         }
 
@@ -3085,23 +3479,79 @@ static void *smartsdr_tx_thread(void *arg)
 
         if (pkt_len <= 0)
         {
-            continue;
-        }
-
-        if (!ss->running || !smartsdr_lock_stream_session(priv, ss))
-        {
+            stream_mark_failed(stream, RIG_COMM_REASON_NONE);
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            if (ss->tx_dispatch_status == -RIG_ETIMEOUT)
+            {
+                ss->tx_dispatch_status = -RIG_EINTERNAL;
+            }
+            ss->tx_draining = 0;
+            pthread_mutex_unlock(&stream->ringbuf.lock);
             break;
         }
 
-        if (sendto(priv->udp_sock, (char *)pkt_buf, pkt_len, 0,
-                   (struct sockaddr *)&priv->radio_udp_addr,
-                   sizeof(priv->radio_udp_addr)) < 0)
         {
-            rig_debug(RIG_DEBUG_WARN, "%s: TX sendto failed: %s\n",
-                      __func__, strerror(errno));
+            unsigned send_fail_reason = RIG_COMM_REASON_SOCKET_ERROR;
+
+            send_rc = smartsdr_tx_send_packet(priv, ss, pkt_buf, pkt_len,
+                                              got > 0, &send_fail_reason);
+
+            if (send_rc == -RIG_ENAVAIL)
+            {
+                break;
+            }
+
+            if (send_rc != RIG_OK)
+            {
+                /* Publish stream failure and diagnostic reason before updating
+                 * tx_dispatch_status so drain cannot return -RIG_EIO before
+                 * rig_stream_get_stats() sees the failure reason. */
+                stream_mark_failed(stream, send_fail_reason);
+                pthread_mutex_lock(&stream->ringbuf.lock);
+                ss->tx_dispatch_status = send_rc;
+                ss->tx_draining = 0;
+                if (stream->tx_target_count == 0)
+                {
+                    stream->tx_target_wake = 0;
+                }
+                pthread_mutex_unlock(&stream->ringbuf.lock);
+                break;
+            }
         }
-        pthread_mutex_unlock(&priv->stream_session_mutex);
+
+        if (got > 0)
+        {
+            if (!smartsdr_tx_service_due_targets(ss, stream))
+            {
+                break;
+            }
+
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            if (ss->tx_dispatch_status == -RIG_ETIMEOUT)
+            {
+                ss->tx_dispatch_status = RIG_OK;
+            }
+            if (stream->ringbuf.count == 0)
+            {
+                ss->tx_draining = 0;
+                if (stream->tx_target_count == 0)
+                {
+                    stream->tx_target_wake = 0;
+                }
+            }
+            pthread_mutex_unlock(&stream->ringbuf.lock);
+        }
     }
+
+    pthread_mutex_lock(&stream->ringbuf.lock);
+    if (ss->tx_dispatch_status == -RIG_ETIMEOUT)
+    {
+        ss->tx_dispatch_status = stream->ringbuf.failed ? -RIG_EIO : -RIG_ENAVAIL;
+    }
+    ss->tx_draining = 0;
+    ss->tx_target_pending = 0;
+    ss->tx_thread_exited = 1;
+    pthread_mutex_unlock(&stream->ringbuf.lock);
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: TX thread exiting\n", __func__);
     return NULL;

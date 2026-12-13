@@ -181,6 +181,7 @@
     .stream_caps = smartsdr_stream_caps,
     .stream_open =  smartsdr_stream_open,
     .stream_close = smartsdr_stream_close,
+    .stream_drain = smartsdr_stream_drain,
     .stream_hardware_time = smartsdr_stream_hardware_time,
 
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
