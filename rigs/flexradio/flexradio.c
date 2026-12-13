@@ -57,6 +57,7 @@ DECLARE_INITRIG_BACKEND(flexradio)
     rig_register(&smartsdr_f_rig_caps);
     rig_register(&smartsdr_g_rig_caps);
     rig_register(&smartsdr_h_rig_caps);
+    rig_register(&smartsdr_iq_rig_caps);
 
     return RIG_OK;
 }

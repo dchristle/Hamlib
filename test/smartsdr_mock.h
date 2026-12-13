@@ -38,7 +38,20 @@
 #define SMARTSDR_MOCK_MAX_COMMANDS 256
 #define SMARTSDR_MOCK_MAX_REPLIES   16
 #define SMARTSDR_MOCK_MAX_STATUS    16
+#define SMARTSDR_MOCK_MAX_CMD_STATUS 16
 #define SMARTSDR_MOCK_LINE_LEN    2048
+
+/* Status line emitted automatically when a command matching prefix arrives.
+ * min_hit==0 emits on every matching command; min_hit>0 emits once the
+ * matching command has been seen at least min_hit times. */
+struct smartsdr_mock_cmd_status
+{
+    char prefix[64];
+    char line[SMARTSDR_MOCK_LINE_LEN];
+    int after_reply;
+    int min_hit;
+    int hits;
+};
 
 /* The reply body for a command whose prefix matches. An empty body is a
  * meaningful reply in its own right, so a matching entry always answers. */
@@ -61,6 +74,8 @@ struct smartsdr_mock
     /* Faults a test can inject. */
     volatile int go_silent;     /* hold the connection open, answer nothing */
     volatile int refuse;        /* accept a connection and close it at once */
+    volatile int drop_client;   /* close the active TCP client socket */
+    char handle[16];            /* H<handle> banner and S<handle>| prefix */
 
     /* What the mock has seen. */
     volatile int connections;   /* clients that have connected so far */
@@ -77,6 +92,9 @@ struct smartsdr_mock
     /* Status lines queued by a test, sent as soon as a client is connected. */
     char status[SMARTSDR_MOCK_MAX_STATUS][SMARTSDR_MOCK_LINE_LEN];
     int status_count;
+
+    struct smartsdr_mock_cmd_status cmd_status[SMARTSDR_MOCK_MAX_CMD_STATUS];
+    int cmd_status_count;
 
     /* The slice line the mock sends when the client subscribes to slices.
      * A test can replace it to describe a different radio. */
@@ -139,6 +157,21 @@ void smartsdr_mock_reply(struct smartsdr_mock *m, const char *prefix,
 /* Queue an unsolicited status line. The mock prefixes it with "S<handle>|"
  * and sends it as soon as a client is connected. */
 void smartsdr_mock_push_status(struct smartsdr_mock *m, const char *line);
+
+/* Emit a status line whenever a command starting with prefix arrives. */
+void smartsdr_mock_on_cmd_status(struct smartsdr_mock *m, const char *prefix,
+                                 const char *line, int after_reply,
+                                 int min_hit);
+void smartsdr_mock_clear_cmd_status(struct smartsdr_mock *m);
+
+/* Override the H<handle> banner handed to future connections. */
+void smartsdr_mock_set_handle(struct smartsdr_mock *m, const char *hex);
+
+/* Force-close the current client TCP connection from the mock thread. */
+void smartsdr_mock_disconnect(struct smartsdr_mock *m);
+
+/* Number of client TCP connections accepted so far. */
+int smartsdr_mock_connections(struct smartsdr_mock *m);
 
 /* Whether any command the mock received contains needle. */
 int smartsdr_mock_saw(struct smartsdr_mock *m, const char *needle);

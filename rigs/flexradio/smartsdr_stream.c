@@ -627,6 +627,149 @@ void smartsdr_iq_follow_freq(RIG *rig, double freq_hz)
 }
 
 
+/* Verify this stream still owns the slice it started opening against.
+ * Called with priv->state_lock held. */
+static int smartsdr_stream_slice_valid(const struct smartsdr_priv_data *priv,
+                                       const struct smartsdr_stream_state *ss)
+{
+    if (priv->session_lost || priv->session_gen != ss->session_gen)
+    {
+        return 0;
+    }
+
+    if (!smartsdr_main_slice_bound(priv) || priv->slicenum != ss->slice_num)
+    {
+        return 0;
+    }
+
+    if (priv->own_slice)
+    {
+        const struct smartsdr_slice_info *info = &priv->slices[ss->slice_num];
+
+        if (!info->in_use || priv->client_handle == 0U
+                || info->client_handle != priv->client_handle
+                || info->incarnation != ss->slice_incarnation)
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+/* Verify this stream still owns the slice (and, once a borrowed pan has been
+ * chosen, that the slice still sits on that pan). Called with state_lock held. */
+static int smartsdr_stream_binding_valid(const struct smartsdr_priv_data *priv,
+                                         const struct smartsdr_stream_state *ss)
+{
+    if (!smartsdr_stream_slice_valid(priv, ss))
+    {
+        return 0;
+    }
+
+    if (ss->pan_id != 0U && !ss->pan_created_by_us
+            && priv->slice_pan_id != ss->pan_id)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* Validate stream slice/pan ownership and optionally snapshot waterfall ID and
+ * client handle under state_lock. */
+static int smartsdr_stream_snapshot_binding(struct smartsdr_priv_data *priv,
+                                            const struct smartsdr_stream_state *ss,
+                                            uint32_t *waterfall_id,
+                                            uint32_t *client_handle)
+{
+    int valid;
+
+    smartsdr_state_lock(priv);
+    valid = smartsdr_stream_binding_valid(priv, ss);
+    if (valid)
+    {
+        if (waterfall_id != NULL)
+        {
+            *waterfall_id = priv->slice_waterfall_id;
+        }
+        if (client_handle != NULL)
+        {
+            *client_handle = priv->client_handle;
+        }
+    }
+    smartsdr_state_unlock(priv);
+    return valid;
+}
+
+
+/* Release radio-side resources created by this stream when this session is
+ * still current. Caller holds stream_session_mutex. Idempotent across open
+ * rollback and close. */
+static void smartsdr_stream_cleanup_radio_locked(RIG *rig,
+                                                 struct smartsdr_priv_data *priv,
+                                                 struct smartsdr_stream_state *ss,
+                                                 int is_rx)
+{
+    char cmd[128];
+    char resp[SMARTSDR_RESP_LEN];
+    int same_session;
+
+    smartsdr_state_lock(priv);
+    same_session = (!priv->session_lost && priv->session_gen == ss->session_gen);
+    if (is_rx)
+    {
+        if (ss->pan_created_by_us && ss->pan_id != 0U)
+        {
+            if (priv->pan_waterfall_bind_pan_id == ss->pan_id)
+            {
+                priv->pan_waterfall_bind_pan_id = 0U;
+            }
+            if (priv->slice_pan_id == ss->pan_id)
+            {
+                priv->slice_pan_id = 0U;
+                priv->slice_waterfall_id = 0U;
+            }
+            if (priv->iq_pan_id == 0U)
+            {
+                priv->pan_center_hz = 0.0;
+            }
+        }
+        else if (priv->pan_waterfall_bind_pan_id == ss->pan_id)
+        {
+            priv->pan_waterfall_bind_pan_id = 0U;
+        }
+    }
+    smartsdr_state_unlock(priv);
+
+    if (same_session)
+    {
+        if (ss->vita_stream_id != 0U)
+        {
+            snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
+            (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        }
+
+        if (is_rx && ss->pan_created_by_us && ss->pan_id != 0U)
+        {
+            snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
+            (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        }
+
+        if (!is_rx && priv->tx_dax_enabled)
+        {
+            (void)smartsdr_transaction_resp(rig, "transmit set dax=0", NULL, 0);
+            priv->tx_dax_enabled = 0;
+            smartsdr_apply_tx_audio_source(rig);
+        }
+    }
+
+    ss->vita_stream_id = 0U;
+    ss->pan_id = 0U;
+    ss->pan_created_by_us = 0;
+}
+
+
 /* Find or create the panadapter that the DAXIQ RX stream binds to, and record
  * its ID and ownership in ss. Returns RIG_OK or a negative error code. */
 static int smartsdr_setup_panadapter(RIG *rig,
@@ -638,15 +781,36 @@ static int smartsdr_setup_panadapter(RIG *rig,
     char resp[SMARTSDR_RESP_LEN];
     int retval;
     uint32_t pan_id = 0;
+    uint32_t slice_pan_id;
+    uint32_t slice_waterfall_id;
 
-    if (priv->slice_pan_id == 0U)
+    smartsdr_state_lock(priv);
+    if (!smartsdr_stream_slice_valid(priv, ss))
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
+    slice_pan_id = priv->slice_pan_id;
+    smartsdr_state_unlock(priv);
+
+    if (slice_pan_id == 0U)
     {
         (void)smartsdr_sync_display_slice_status(rig);
+
+        smartsdr_state_lock(priv);
+        if (!smartsdr_stream_slice_valid(priv, ss))
+        {
+            smartsdr_state_unlock(priv);
+            return -RIG_ENAVAIL;
+        }
+        slice_pan_id = priv->slice_pan_id;
+        smartsdr_state_unlock(priv);
     }
 
-    if (priv->slice_pan_id != 0U)
+    if (slice_pan_id != 0U)
     {
-        pan_id = priv->slice_pan_id;
+        pan_id = slice_pan_id;
+        ss->pan_id = pan_id;
         ss->pan_created_by_us = 0;
     }
     else
@@ -655,7 +819,14 @@ static int smartsdr_setup_panadapter(RIG *rig,
         double bw_mhz;
         freq_t f_hz;
 
+        smartsdr_state_lock(priv);
+        if (!smartsdr_stream_slice_valid(priv, ss))
+        {
+            smartsdr_state_unlock(priv);
+            return -RIG_ENAVAIL;
+        }
         f_hz = smartsdr_slice_freq(priv);
+        smartsdr_state_unlock(priv);
 
         if (f_hz <= 0.0) { f_hz = (freq_t)14000000.0; }
 
@@ -669,6 +840,10 @@ static int smartsdr_setup_panadapter(RIG *rig,
 
         if (retval != 0)
         {
+            if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+            {
+                return -RIG_ENAVAIL;
+            }
             snprintf(cmd, sizeof(cmd),
                      "display pan create x=100 y=100 center=%.6f "
                      "bandwidth=%.6f",
@@ -680,9 +855,19 @@ static int smartsdr_setup_panadapter(RIG *rig,
         {
             (void)smartsdr_sync_display_slice_status(rig);
 
-            if (priv->slice_pan_id != 0U)
+            smartsdr_state_lock(priv);
+            if (!smartsdr_stream_slice_valid(priv, ss))
             {
-                pan_id = priv->slice_pan_id;
+                smartsdr_state_unlock(priv);
+                return -RIG_ENAVAIL;
+            }
+            slice_pan_id = priv->slice_pan_id;
+            smartsdr_state_unlock(priv);
+
+            if (slice_pan_id != 0U)
+            {
+                pan_id = slice_pan_id;
+                ss->pan_id = pan_id;
                 ss->pan_created_by_us = 0;
             }
             else
@@ -695,6 +880,8 @@ static int smartsdr_setup_panadapter(RIG *rig,
         }
         else
         {
+            uint32_t wf_from_r = 0U;
+
             if (parse_stream_id(resp, &pan_id) < 0)
             {
                 rig_debug(RIG_DEBUG_ERR,
@@ -703,35 +890,40 @@ static int smartsdr_setup_panadapter(RIG *rig,
                 return -RIG_EPROTO;
             }
 
-            {
-                uint32_t wf_from_r = 0U;
-
-                parse_pan_create_waterfall(resp, &wf_from_r);
-
-                if (wf_from_r != 0U)
-                {
-                    priv->slice_waterfall_id = wf_from_r;
-                }
-            }
-
+            parse_pan_create_waterfall(resp, &wf_from_r);
+            ss->pan_id = pan_id;
             ss->pan_created_by_us = 1;
+
             smartsdr_state_lock(priv);
+            if (!smartsdr_stream_slice_valid(priv, ss))
+            {
+                smartsdr_state_unlock(priv);
+                return -RIG_ENAVAIL;
+            }
+            priv->slice_waterfall_id = wf_from_r;
+            priv->pan_waterfall_bind_pan_id = ss->pan_id;
             priv->pan_center_hz = center_mhz * 1e6;
             smartsdr_state_unlock(priv);
         }
     }
 
-    ss->pan_id = pan_id;
-    priv->pan_waterfall_bind_pan_id = 0U;
-
-    if (ss->pan_created_by_us != 0)
+    smartsdr_state_lock(priv);
+    if (!smartsdr_stream_binding_valid(priv, ss))
     {
-        priv->pan_waterfall_bind_pan_id = ss->pan_id;
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
     }
+    if (ss->pan_created_by_us == 0)
+    {
+        priv->pan_waterfall_bind_pan_id = 0U;
+    }
+    slice_pan_id = priv->slice_pan_id;
+    slice_waterfall_id = priv->slice_waterfall_id;
+    smartsdr_state_unlock(priv);
 
-    if (ss->pan_id != 0U && priv->slice_waterfall_id == 0U
+    if (ss->pan_id != 0U && slice_waterfall_id == 0U
             && ss->pan_created_by_us == 0
-            && priv->slice_pan_id == ss->pan_id)
+            && slice_pan_id == ss->pan_id)
     {
         snprintf(cmd, sizeof(cmd), "display pan set 0x%x fps=10",
                  ss->pan_id);
@@ -746,35 +938,12 @@ static int smartsdr_setup_panadapter(RIG *rig,
 /* Backend stream callbacks                                            */
 /* ------------------------------------------------------------------ */
 
-/* Ask the radio for a DAX-IQ stream and the panadapter it is referenced to.
- * The caller owns ss and releases it, so failures here just report. */
-/* Undo the panadapter this open created, if it created one. Every failure
- * after the panadapter exists has to do this, and doing it in three places by
- * hand is how one of them ends up different from the others. */
-static void smartsdr_iq_drop_our_pan(RIG *rig, struct smartsdr_priv_data *priv,
-                                     struct smartsdr_stream_state *ss,
-                                     int is_rx)
-{
-    char cmd[128];
-    char resp[SMARTSDR_RESP_LEN];
-
-    if (is_rx && ss->pan_created_by_us != 0 && ss->pan_id != 0)
-    {
-        snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
-        (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
-    }
-
-    priv->pan_waterfall_bind_pan_id = 0U;
-}
-
-
 /* Ask the radio for the DAX-IQ stream. Four spellings, oldest firmware last:
  * the modern "type=dax_iq" form with and without an explicit endpoint, then
  * the legacy "daxiq=" form the same two ways. Only the modern form understands
  * daxiq_rate, so which one answered decides whether the rate is sent. */
 static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
-                                     struct smartsdr_stream_state *ss,
-                                     int is_rx)
+                                     struct smartsdr_stream_state *ss)
 {
     struct rig_stream *stream = ss->stream;
     char cmd[128];
@@ -794,6 +963,10 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
 
     if (retval != RIG_OK)
     {
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
         snprintf(cmd, sizeof(cmd),
                  "stream create type=dax_iq daxiq_channel=%d",
                  ss->dax_channel);
@@ -806,6 +979,10 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
     }
     else if (have_lip)
     {
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
         snprintf(cmd, sizeof(cmd), "stream create daxiq=%d ip=%s port=%d",
                  ss->dax_channel, lip, priv->udp_port);
         retval = smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
@@ -813,6 +990,10 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
 
     if (retval != RIG_OK)
     {
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
         snprintf(cmd, sizeof(cmd), "stream create daxiq=%d", ss->dax_channel);
         retval = smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
     }
@@ -821,7 +1002,6 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
     {
         rig_debug(RIG_DEBUG_ERR, "%s: stream create dax_iq failed: %d\n",
                   __func__, retval);
-        smartsdr_iq_drop_our_pan(rig, priv, ss, is_rx);
         return -RIG_EIO;
     }
 
@@ -830,8 +1010,12 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
         rig_debug(RIG_DEBUG_ERR,
                   "%s: failed to parse DAXIQ stream ID from: %s\n",
                   __func__, resp);
-        smartsdr_iq_drop_our_pan(rig, priv, ss, is_rx);
         return -RIG_EPROTO;
+    }
+
+    if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+    {
+        return -RIG_ENAVAIL;
     }
 
     if (modern_dax_iq)
@@ -846,16 +1030,24 @@ static int smartsdr_iq_create_stream(RIG *rig, struct smartsdr_priv_data *priv,
 
 /* Point the DAX-IQ channel at the panadapter feeding it. Firmware disagrees on
  * which object owns that binding, so the panafall is tried first, then the
- * waterfall, then the panadapter under each of its two spellings. Failing all
- * four leaves a stream nothing will ever fill, so the stream goes back too. */
+ * waterfall, then the panadapter under each of its two spellings. Slice and
+ * pan ownership are revalidated around every command so a lost or reassigned
+ * slice never drives fallback commands against another client's panadapter. */
 static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
                                    struct smartsdr_stream_state *ss)
 {
     struct rig_stream *stream = ss->stream;
     char cmd[128];
     char resp[SMARTSDR_RESP_LEN];
-    uint32_t waterfall_id = priv->slice_waterfall_id;
+    uint32_t waterfall_id = 0U;
+    uint32_t client_handle = 0U;
     int retval = -RIG_EPROTO;
+
+    if (!smartsdr_stream_snapshot_binding(priv, ss, &waterfall_id,
+                                          &client_handle))
+    {
+        return -RIG_ENAVAIL;
+    }
 
     if (waterfall_id != 0U)
     {
@@ -863,6 +1055,11 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
                  "display panafall set 0x%x daxiq_channel=%d",
                  waterfall_id, ss->dax_channel);
         retval = smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        if (!smartsdr_stream_snapshot_binding(priv, ss, &waterfall_id,
+                                              &client_handle))
+        {
+            return -RIG_ENAVAIL;
+        }
     }
 
     if (retval != RIG_OK && waterfall_id != 0U)
@@ -874,6 +1071,11 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
         rig_debug(RIG_DEBUG_VERBOSE,
                   "%s: panafall daxiq bind failed, tried waterfall: %d\n",
                   __func__, retval);
+        if (!smartsdr_stream_snapshot_binding(priv, ss, &waterfall_id,
+                                              &client_handle))
+        {
+            return -RIG_ENAVAIL;
+        }
     }
 
     if (retval != RIG_OK)
@@ -881,6 +1083,10 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
         snprintf(cmd, sizeof(cmd), "display pan set 0x%x daxiq_channel=%d",
                  ss->pan_id, ss->dax_channel);
         retval = smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, &client_handle))
+        {
+            return -RIG_ENAVAIL;
+        }
     }
 
     if (retval != RIG_OK)
@@ -888,6 +1094,10 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
         snprintf(cmd, sizeof(cmd), "display pan set 0x%x daxiq=%d",
                  ss->pan_id, ss->dax_channel);
         retval = smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, &client_handle))
+        {
+            return -RIG_ENAVAIL;
+        }
     }
 
     if (retval != RIG_OK)
@@ -896,24 +1106,27 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
                   "%s: DAXIQ bind failed (panafall/waterfall "
                   "and pan fallback): %d\n",
                   __func__, retval);
-        snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
-        (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
-        smartsdr_iq_drop_our_pan(rig, priv, ss, 1);
         return -RIG_EIO;
     }
 
+    smartsdr_state_lock(priv);
     priv->pan_waterfall_bind_pan_id = 0U;
+    smartsdr_state_unlock(priv);
 
     /* Newer firmware wants the channel claimed by client handle as well; older
      * firmware ignores it, so a failure here is not one. */
-    if (priv->client_handle != 0U && ss->pan_id != 0U)
+    if (client_handle != 0U && ss->pan_id != 0U)
     {
         snprintf(cmd, sizeof(cmd),
                  "dax iq s %d pan=0x%x daxiq_rate=%d client_handle=0x%x",
                  ss->dax_channel, (unsigned)ss->pan_id,
                  stream->backend_config.sample_rate,
-                 (unsigned)priv->client_handle);
+                 (unsigned)client_handle);
         smartsdr_command_or_warn(rig, cmd);
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
     }
 
     return RIG_OK;
@@ -936,12 +1149,22 @@ static int smartsdr_open_iq_stream(RIG *rig, struct smartsdr_priv_data *priv,
         }
     }
 
+    if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+    {
+        return -RIG_ENAVAIL;
+    }
+
     /* Official API: slice set dax=<ch> assigns DAX audio/IQ routing for slice. */
-    snprintf(cmd, sizeof(cmd), "slice set %d dax=%d", priv->slicenum,
+    snprintf(cmd, sizeof(cmd), "slice set %d dax=%d", ss->slice_num,
              ss->dax_channel);
     smartsdr_command_or_warn(rig, cmd);
 
-    retval = smartsdr_iq_create_stream(rig, priv, ss, is_rx);
+    if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    retval = smartsdr_iq_create_stream(rig, priv, ss);
 
     if (retval != RIG_OK)
     {
@@ -965,6 +1188,11 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
     char cmd[128];
     char resp[SMARTSDR_RESP_LEN];
     int retval;
+
+    if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+    {
+        return -RIG_ENAVAIL;
+    }
 
     if (is_rx)
     {
@@ -995,10 +1223,20 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
         return -RIG_EPROTO;
     }
 
+    if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+    {
+        return -RIG_ENAVAIL;
+    }
+
     /* For TX streams, enable metering in RX mode */
     if (!is_rx)
     {
         smartsdr_command_or_warn(rig, "transmit set met_in_rx=1");
+
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
 
         /* Creating the dax_tx stream only opens the pipe; the radio still
          * modulates from the microphone until told that DAX is the
@@ -1021,6 +1259,7 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
      * rig_stream fields directly here is intended, not a layering violation. */
     int is_iq = stream_type_is_iq(stream->type);
     int is_rx = stream_type_is_rx(stream->type);
+    double slice_hz = 0.0;
 
     rig_debug(RIG_DEBUG_VERBOSE, "%s: type=%d is_iq=%d is_rx=%d\n",
               __func__, stream->type, is_iq, is_rx);
@@ -1049,11 +1288,25 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 
     ss->stream = stream;
     ss->rig = rig;
-    ss->dax_channel = priv->slicenum + 1;
     ss->burst_ptt = (stream->caps_flags & RIG_STREAM_CAP_BURST_PTT) != 0;
 
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        free(ss);
+        return -RIG_ENAVAIL;
+    }
+    ss->slice_num = priv->slicenum;
+    ss->slice_incarnation = priv->slices[ss->slice_num].incarnation;
+    ss->dax_channel = ss->slice_num + 1;
     ss->session_gen = priv->session_gen;
+    if (!smartsdr_stream_slice_valid(priv, ss))
+    {
+        smartsdr_state_unlock(priv);
+        free(ss);
+        return -RIG_ENAVAIL;
+    }
     smartsdr_state_unlock(priv);
 
     /* Resolve the radio IP before UDP registration so the nudge reaches the
@@ -1085,6 +1338,7 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 
     if (retval != RIG_OK)
     {
+        smartsdr_stream_cleanup_radio_locked(rig, priv, ss, is_rx);
         smartsdr_stream_release_udp(rig);
         free(ss);
         return retval;
@@ -1093,14 +1347,18 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
     rig_debug(RIG_DEBUG_VERBOSE, "%s: stream_id=0x%x dax=%d\n",
               __func__, ss->vita_stream_id, ss->dax_channel);
 
-    ss->running = 1;
-
-    /* Publish under the same lock used to deliver loss. A loss that already
-     * passed this table cannot leave a newly registered stream waiting. */
+    /* Validate ownership and publish atomically under stream_lock -> state_lock
+     * so a loss that already passed this table cannot strand a new stream and a
+     * lost slice/pan never publishes an incomplete IQ binding. */
     pthread_mutex_lock(&priv->stream_lock);
+    smartsdr_state_lock(priv);
     if (priv->session_lost)
     {
         retval = -RIG_EIO;
+    }
+    else if (!smartsdr_stream_binding_valid(priv, ss))
+    {
+        retval = -RIG_ENAVAIL;
     }
     else if (is_rx)
     {
@@ -1111,54 +1369,108 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
         {
             if (!priv->rx_streams[slot])
             {
+                ss->running = 1;
                 priv->rx_streams[slot] = ss;
+                priv->pan_waterfall_bind_pan_id = 0U;
+                if (is_iq && ss->pan_id != 0U)
+                {
+                    priv->iq_pan_id = ss->pan_id;
+                    priv->iq_sample_rate = stream->backend_config.sample_rate;
+                    priv->iq_session_gen = ss->session_gen;
+                    slice_hz = (double)smartsdr_slice_freq(priv);
+                }
                 retval = RIG_OK;
                 break;
             }
         }
     }
-    else if (pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss) == 0)
-    {
-        priv->tx_stream = ss;
-    }
     else
     {
-        retval = -RIG_EINTERNAL;
+        retval = RIG_OK;
+    }
+    smartsdr_state_unlock(priv);
+
+    if (!is_rx && retval == RIG_OK)
+    {
+        ss->running = 1;
+        if (pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss) == 0)
+        {
+            priv->tx_stream = ss;
+        }
+        else
+        {
+            ss->running = 0;
+            retval = -RIG_EINTERNAL;
+        }
     }
     pthread_mutex_unlock(&priv->stream_lock);
 
     if (retval != RIG_OK)
     {
-        priv->pan_waterfall_bind_pan_id = 0U;
+        smartsdr_stream_cleanup_radio_locked(rig, priv, ss, is_rx);
         smartsdr_stream_release_udp(rig);
         free(ss);
         return retval;
     }
 
-    priv->pan_waterfall_bind_pan_id = 0U;
-    stream->backend_priv = ss;
-
     if (is_iq && is_rx && ss->pan_id != 0U)
     {
-        double slice_hz;
-
-        smartsdr_state_lock(priv);
-        priv->iq_pan_id = ss->pan_id;
-        priv->iq_sample_rate = stream->backend_config.sample_rate;
-        priv->iq_session_gen = ss->session_gen;
-        slice_hz = (double)smartsdr_slice_freq(priv);
-        smartsdr_state_unlock(priv);
+        int owned;
+        double initial_center_hz = 0.0;
 
         smartsdr_recenter_pan_on_slice(rig, priv, slice_hz);
 
         smartsdr_state_lock(priv);
-        if (priv->pan_center_hz > 0.0)
+        owned = smartsdr_stream_binding_valid(priv, ss);
+        if (owned)
         {
-            stream->center_freq = (freq_t)priv->pan_center_hz;
+            initial_center_hz = priv->pan_center_hz;
         }
         smartsdr_state_unlock(priv);
+
+        if (!owned)
+        {
+            int slot;
+
+            ss->running = 0;
+            pthread_mutex_lock(&priv->stream_lock);
+            for (slot = 0; slot < SMARTSDR_MAX_RX_STREAMS; slot++)
+            {
+                if (priv->rx_streams[slot] == ss)
+                {
+                    priv->rx_streams[slot] = NULL;
+                    break;
+                }
+            }
+            smartsdr_state_lock(priv);
+            if (priv->iq_pan_id == ss->pan_id
+                    && priv->iq_session_gen == ss->session_gen)
+            {
+                priv->iq_pan_id = 0U;
+                priv->iq_sample_rate = 0;
+                priv->iq_session_gen = 0;
+                if (ss->pan_created_by_us)
+                {
+                    priv->pan_center_hz = 0.0;
+                }
+            }
+            retval = priv->session_lost ? -RIG_EIO : -RIG_ENAVAIL;
+            smartsdr_state_unlock(priv);
+            pthread_mutex_unlock(&priv->stream_lock);
+
+            smartsdr_stream_cleanup_radio_locked(rig, priv, ss, 1);
+            smartsdr_stream_release_udp(rig);
+            free(ss);
+            return retval;
+        }
+
+        if (initial_center_hz > 0.0)
+        {
+            stream->center_freq = (freq_t)initial_center_hz;
+        }
     }
 
+    stream->backend_priv = ss;
     return RIG_OK;
 }
 
@@ -1178,8 +1490,6 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct smartsdr_stream_state *ss =
         (struct smartsdr_stream_state *)stream->backend_priv;
-    char cmd[128];
-    char resp[SMARTSDR_RESP_LEN];
 
     if (!ss)
     {
@@ -1235,22 +1545,8 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
 
     if (smartsdr_lock_stream_session(priv, ss))
     {
-        snprintf(cmd, sizeof(cmd), "stream remove 0x%x", ss->vita_stream_id);
-        (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
-
-        if (ss->pan_created_by_us && ss->pan_id != 0)
-        {
-            snprintf(cmd, sizeof(cmd), "display pan remove 0x%x", ss->pan_id);
-            (void)smartsdr_transaction_resp(rig, cmd, resp, sizeof(resp));
-        }
-
-        if (!stream_type_is_rx(stream->type) && priv->tx_dax_enabled)
-        {
-            (void)smartsdr_transaction_resp(rig, "transmit set dax=0", NULL, 0);
-            priv->tx_dax_enabled = 0;
-            smartsdr_apply_tx_audio_source(rig);
-        }
-
+        smartsdr_stream_cleanup_radio_locked(rig, priv, ss,
+                                             stream_type_is_rx(stream->type));
         pthread_mutex_unlock(&priv->stream_session_mutex);
     }
 

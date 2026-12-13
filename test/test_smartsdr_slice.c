@@ -809,6 +809,84 @@ void test_split_reuse_leaves_existing_slice_txant_and_active_alone(void)
 }
 
 
+static void test_receive_iq_simplex_and_rig_split_with_foreign_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    char path[64];
+    split_t split = RIG_SPLIT_ON;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+    ant_t curr = RIG_ANT_NONE, tx = RIG_ANT_NONE, rx = RIG_ANT_NONE;
+    value_t opt = {0};
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.074000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=DIGU pan=0x40000001 "
+        "tx=1 active=1 rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.074000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=DIGU pan=0x40000001 "
+        "tx=1 active=1 rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2", 0, 0);
+
+    rig = rig_init(RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig != NULL);
+    smartsdr_mock_pathname(&m, path, sizeof(path));
+    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), path);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "200");
+    rig_set_conf(rig, rig_token_lookup(rig, "retry"), "0");
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout_retry"), "0");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* Simplex / Fake It start: single owned slice with TX on itself. */
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &opt,
+                           &curr, &tx, &rx) == RIG_OK);
+    TEST_CHECK(rx == RIG_ANT_3 && tx == RIG_ANT_2);
+
+    /* Rig split creates a second slice (C) without touching foreign Slice A. */
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 txant=ANT2"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 active=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 "));
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14075500.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 14.075500"));
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14074000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.074000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 0 "));
+
+    /* Calling rig_get_split_vfo first populates the frontend split cache;
+     * rig_set_split_vfo must still reach the backend for RIG_MODEL_SMARTSDR_IQ. */
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_ON);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                  RIG_VFO_MAIN) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice set 1 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 2"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 0"));
+
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "split_mode_sends_the_width_after_the_mode", test_split_mode_sends_the_width_after_the_mode },
@@ -833,5 +911,6 @@ TEST_LIST =
     { "split_create_skips_txant_when_bound_txant_unknown", test_split_create_skips_txant_when_bound_txant_unknown },
     { "split_create_rolls_back_on_txant_or_active_refusal", test_split_create_rolls_back_on_txant_or_active_refusal },
     { "split_reuse_leaves_existing_slice_txant_and_active_alone", test_split_reuse_leaves_existing_slice_txant_and_active_alone },
+    { "receive_iq_simplex_and_rig_split_with_foreign_slice", test_receive_iq_simplex_and_rig_split_with_foreign_slice },
     { NULL, NULL }
 };

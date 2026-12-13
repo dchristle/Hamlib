@@ -1510,6 +1510,772 @@ void test_own_client_handle_survives_other_client_slice_status(void)
 }
 
 
+static void test_receive_iq_adopts_own_client_slice_without_creating(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    freq_t freq = 0.0;
+    split_t split = RIG_SPLIT_ON;
+    vfo_t tx_vfo = RIG_VFO_NONE;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=RX_A txant=ANT2 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000000 center=14.200000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->slicenum == 1);
+    TEST_CHECK(priv->opened_slice == -1);
+    TEST_CHECK(priv->slice_pan_id == 0x40000001U);
+    TEST_CHECK(priv->pan_center_hz == 14100000.0);
+    smartsdr_state_unlock(priv);
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+    TEST_CHECK(freq == 14100000.0);
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14074000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.074000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 0 "));
+
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_waits_for_late_own_slice_after_foreign_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    freq_t freq = 0.0;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1", 0, 0);
+    /* Own slice arrives only on the second sub slice all flush. */
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1", 0, 2);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000000 center=14.200000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->slicenum == 1);
+    TEST_CHECK(priv->opened_slice == -1);
+    TEST_CHECK(priv->slice_pan_id == 0x40000001U);
+    TEST_CHECK(priv->pan_center_hz == 14100000.0);
+    smartsdr_state_unlock(priv);
+    TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+    TEST_CHECK(freq == 14100000.0);
+
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_creates_own_slice_and_ignores_foreign_pan(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000000 center=14.200000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "slice create", "1");
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x0 tx=1 active=1",
+        0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    /* Replaying the default slice=A token must not make Receive IQ reject B. */
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "slice"), "A") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice create"));
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->slicenum == 1);
+    TEST_CHECK(priv->opened_slice == 1);
+    TEST_CHECK(priv->slice_pan_id == 0U);
+    TEST_CHECK(priv->pan_center_hz == 0.0);
+    smartsdr_state_unlock(priv);
+
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 0"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_created_slice_zero_ignores_foreign_pan(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=21.074000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "slice create", "0");
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 0",
+        "slice 0 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=A mode=USB pan=0x40000002 "
+        "tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000002 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "sub slice 0"));
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->slicenum == 0);
+    TEST_CHECK(priv->opened_slice == 0);
+    TEST_CHECK(priv->slice_pan_id == 0x40000002U);
+    TEST_CHECK(priv->pan_center_hz == 14100000.0);
+    smartsdr_state_unlock(priv);
+
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_reconnect_reacquires_owned_slice_and_retires_stale_pan(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    int waited;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->slicenum == 1);
+    TEST_CHECK(priv->slice_pan_id == 0x40000001U);
+    smartsdr_state_unlock(priv);
+
+    /* Next session gets a new handle and Slice C; Slice B now belongs to a
+     * foreign client on the old pan ID. */
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_set_handle(&m, "5678EF01");
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.250000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 2 in_use=1 RF_frequency=7.074000 client_handle=0x5678EF01 "
+        "index_letter=C mode=DIGU pan=0x40000003 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 2",
+        "slice 2 in_use=1 RF_frequency=7.074000 client_handle=0x5678EF01 "
+        "index_letter=C mode=DIGU pan=0x40000003 tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.250000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000003 center=7.074000 bandwidth=0.200000", 0, 0);
+
+    smartsdr_mock_disconnect(&m);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_SOCKET_ERROR);
+
+    for (waited = 0; waited < 15000; waited += 25)
+    {
+        int lost;
+
+        smartsdr_state_lock(priv);
+        lost = priv->session_lost;
+        smartsdr_state_unlock(priv);
+        if (smartsdr_mock_connections(&m) >= 2 && !lost)
+        {
+            break;
+        }
+        usleep(25 * 1000);
+    }
+
+    smartsdr_state_lock(priv);
+    TEST_CHECK(smartsdr_mock_connections(&m) >= 2 && !priv->session_lost);
+    TEST_CHECK(priv->client_handle == 0x5678EF01U);
+    TEST_CHECK(priv->slicenum == 2);
+    TEST_CHECK(priv->slice_pan_id == 0x40000003U);
+    TEST_CHECK(priv->pan_center_hz == 7074000.0);
+    smartsdr_state_unlock(priv);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7076000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 7.076000"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1 "));
+
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_failed_open_preserves_foreign_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 0 in_use=1 RF_frequency=14.200000 client_handle=0xDEADBEEF "
+        "index_letter=A mode=USB pan=0x40000000 tx=1 active=1", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    rig_set_conf(rig, rig_token_lookup(rig, "slice_missing"), "FAIL");
+
+    TEST_CHECK(rig_open(rig) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 0"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_unbound_after_slice_removal_fails_safely(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    value_t val;
+    int func_status = 0;
+    ant_t ant_curr = RIG_ANT_NONE, ant_tx = RIG_ANT_NONE, ant_rx = RIG_ANT_NONE;
+    value_t ant_opt = {0};
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 audio_level=50 audio_mute=0 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 audio_level=50 audio_mute=0 "
+        "rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* Remove our slice and let another client reuse the same index. */
+    smartsdr_mock_push_status(&m, "slice 1 in_use=0");
+    smartsdr_mock_push_status(
+        &m,
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000009 tx=1 active=1 "
+        "audio_level=80 audio_mute=1 rxant=ANT2 txant=ANT2 "
+        "tx_ant_list=ANT1,ANT2");
+    pump(rig);
+
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_AF, &val)
+               == -RIG_ENAVAIL);
+    TEST_CHECK(rig_get_func(rig, RIG_VFO_CURR, RIG_FUNC_MUTE, &func_status)
+               == -RIG_ENAVAIL);
+    val.f = 0.5f;
+    TEST_CHECK(rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_AF, val)
+               == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14074000.0) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_mode(rig, RIG_VFO_CURR, RIG_MODE_USB,
+                            RIG_PASSBAND_NORMAL) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_ant(rig, RIG_VFO_CURR, RIG_ANT_2, ant_opt)
+               == -RIG_ENAVAIL);
+    TEST_CHECK(rig_get_ant(rig, RIG_VFO_CURR, RIG_ANT_CURR, &ant_opt,
+                           &ant_curr, &ant_tx, &ant_rx) == -RIG_ENAVAIL);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_MAIN) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1"));
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void assert_no_published_rx_stream(struct smartsdr_priv_data *priv);
+
+static void test_receive_iq_slice_loss_during_open_iq_skips_dax_and_fails(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000010");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+
+    /* Slice B disappears and is reassigned to another client while client
+     * udpport runs during rig_stream_open(). Stream opening must revalidate
+     * ownership before issuing slice set dax= or pan commands. */
+    smartsdr_mock_on_cmd_status(
+        &m, "client udpport",
+        "slice 1 in_use=0", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "client udpport",
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 1 dax="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "stream create"));
+    assert_no_published_rx_stream(priv_of(rig));
+    rig_stream_config_free(cfg);
+
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void assert_no_published_rx_stream(struct smartsdr_priv_data *priv)
+{
+    int i;
+
+    pthread_mutex_lock(&priv->stream_lock);
+    for (i = 0; i < SMARTSDR_MAX_RX_STREAMS; i++)
+    {
+        TEST_CHECK(priv->rx_streams[i] == NULL);
+    }
+    TEST_CHECK(priv->udp_users == 0);
+    pthread_mutex_unlock(&priv->stream_lock);
+
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->iq_pan_id == 0U);
+    TEST_CHECK(priv->iq_sample_rate == 0);
+    TEST_CHECK(priv->iq_session_gen == 0);
+    TEST_CHECK(priv->pan_waterfall_bind_pan_id == 0U);
+    smartsdr_state_unlock(priv);
+}
+
+
+static void test_receive_iq_slice_loss_during_pan_bind_unwinds_and_fails(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000010");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    /* Slice B disappears and is reassigned during the final dax iq s binding
+     * transaction, after stream create and display pan set succeeded. */
+    smartsdr_mock_on_cmd_status(&m, "dax iq s", "slice 1 in_use=0", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "dax iq s",
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax iq s 2 pan=0x40000001"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000010"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan remove 0x40000001"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 center="));
+    assert_no_published_rx_stream(priv);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_slice_loss_during_failed_panafall_skips_fallbacks(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000 "
+        "waterfall=0x42000001", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000012");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    /* First binding attempt (panafall) fails AND slice ownership is lost
+     * before its reply arrives. No subsequent waterfall/pan/dax fallback
+     * commands may be sent against the lost pan/slice. */
+    smartsdr_mock_fail(&m, "display panafall set", "50000001");
+    smartsdr_mock_on_cmd_status(
+        &m, "display panafall set", "slice 1 in_use=0", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "display panafall set",
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display panafall set 0x42000001 daxiq_channel=2"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000012"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display waterfall set"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 daxiq_channel="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 daxiq="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax iq s"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan remove 0x40000001"));
+    assert_no_published_rx_stream(priv);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_borrowed_pan_change_during_open_unwinds_and_reopens(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000013");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    /* Slice keeps index, incarnation and owner, but moves to a new pan during
+     * stream create. Opening against the stale borrowed pan must fail cleanly
+     * without binding 0x40000001. */
+    smartsdr_mock_on_cmd_status(
+        &m, "stream create",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x40000002 "
+        "tx=1 active=1", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "stream create",
+        "display pan 0x40000002 center=14.100000 bandwidth=0.200000", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000013"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 daxiq_channel="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 daxiq="));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax iq s 2 pan=0x40000001"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan remove"));
+    assert_no_published_rx_stream(priv);
+
+    /* Subsequent open succeeds cleanly against the current owned pan 0x40000002. */
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_reply(&m, "stream create", "0x84000014");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == RIG_OK);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000002 daxiq_channel=2"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax iq s 2 pan=0x40000002"));
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->iq_pan_id == 0x40000002U);
+    smartsdr_state_unlock(priv);
+
+    TEST_CHECK(rig_stream_close(rig, iq) == RIG_OK);
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_slice_loss_during_pan_bind_removes_created_pan(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x0 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.100000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=USB pan=0x0 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_reply(&m, "display pan c", "0x40000007");
+    smartsdr_mock_reply(&m, "stream create", "0x84000015");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    /* Slice B is lost during dax iq s after we created both pan 0x40000007
+     * and radio stream 0x84000015. Both must be removed on unwind. */
+    smartsdr_mock_on_cmd_status(&m, "dax iq s", "slice 1 in_use=0", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000015"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan remove 0x40000007"));
+    assert_no_published_rx_stream(priv);
+    smartsdr_state_lock(priv);
+    TEST_CHECK(priv->pan_center_hz == 0.0);
+    smartsdr_state_unlock(priv);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_slice_pan_survives_client_handle_reassignment(void)
+{
+    struct smartsdr_priv_data priv;
+
+    memset(&priv, 0, sizeof(priv));
+    priv.slicenum = 1;
+    priv.split_created_slice = -1;
+    priv.split_tx_slice = -1;
+    priv.opened_slice = -1;
+    priv.client_handle = 0x1234ABCDU;
+
+    smartsdr_slice_info_absorb(
+        &priv, 1,
+        "SDEADBEEF|slice 1 in_use=1 client_handle=0xDEADBEEF pan=0x40000000");
+    TEST_CHECK(priv.slices[1].pan_id == 0x40000000U);
+
+    smartsdr_slice_info_absorb(
+        &priv, 1,
+        "S1234ABCD|slice 1 in_use=1 pan=0x40000009 client_handle=0x1234ABCD");
+    TEST_CHECK(priv.slices[1].client_handle == 0x1234ABCDU);
+    TEST_CHECK(priv.slices[1].pan_id == 0x40000009U);
+}
+
+
 TEST_LIST =
 {
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
@@ -1534,5 +2300,18 @@ TEST_LIST =
     { "closing_stale_stream_after_reconnect_keeps_replacement", test_closing_stale_stream_after_reconnect_keeps_replacement },
     { "closing_stale_tx_stream_after_reconnect_skips_radio_cleanup", test_closing_stale_tx_stream_after_reconnect_skips_radio_cleanup },
     { "own_client_handle_survives_other_client_slice_status", test_own_client_handle_survives_other_client_slice_status },
+    { "receive_iq_adopts_own_client_slice_without_creating", test_receive_iq_adopts_own_client_slice_without_creating },
+    { "receive_iq_waits_for_late_own_slice_after_foreign_slice", test_receive_iq_waits_for_late_own_slice_after_foreign_slice },
+    { "receive_iq_creates_own_slice_and_ignores_foreign_pan", test_receive_iq_creates_own_slice_and_ignores_foreign_pan },
+    { "receive_iq_created_slice_zero_ignores_foreign_pan", test_receive_iq_created_slice_zero_ignores_foreign_pan },
+    { "receive_iq_reconnect_reacquires_owned_slice_and_retires_stale_pan", test_receive_iq_reconnect_reacquires_owned_slice_and_retires_stale_pan },
+    { "receive_iq_failed_open_preserves_foreign_slice", test_receive_iq_failed_open_preserves_foreign_slice },
+    { "receive_iq_unbound_after_slice_removal_fails_safely", test_receive_iq_unbound_after_slice_removal_fails_safely },
+    { "receive_iq_slice_loss_during_open_iq_skips_dax_and_fails", test_receive_iq_slice_loss_during_open_iq_skips_dax_and_fails },
+    { "receive_iq_slice_loss_during_pan_bind_unwinds_and_fails", test_receive_iq_slice_loss_during_pan_bind_unwinds_and_fails },
+    { "receive_iq_slice_loss_during_failed_panafall_skips_fallbacks", test_receive_iq_slice_loss_during_failed_panafall_skips_fallbacks },
+    { "receive_iq_borrowed_pan_change_during_open_unwinds_and_reopens", test_receive_iq_borrowed_pan_change_during_open_unwinds_and_reopens },
+    { "receive_iq_slice_loss_during_pan_bind_removes_created_pan", test_receive_iq_slice_loss_during_pan_bind_removes_created_pan },
+    { "slice_pan_survives_client_handle_reassignment", test_slice_pan_survives_client_handle_reassignment },
     { NULL, NULL }
 };

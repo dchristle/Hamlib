@@ -248,8 +248,11 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
-        priv->slicenum = n;
-        priv->slice_explicit = 1;
+        if (!priv->own_slice)
+        {
+            priv->slicenum = n;
+            priv->slice_explicit = 1;
+        }
         return RIG_OK;
     }
 

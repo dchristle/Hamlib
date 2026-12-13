@@ -394,15 +394,19 @@ int smartsdr_control_start(RIG *rig)
 
     smartsdr_state_lock(priv);
     memset(priv->slices, 0, sizeof(priv->slices));
+    smartsdr_props_clear_slice(priv);
     priv->split_created_slice = -1;
     priv->split_tx_slice = -1;
     priv->opened_slice = -1;
+    priv->own_slice_bound = 0;
     priv->client_handle = 0;
+    priv->slice_pan_id = 0U;
+    priv->slice_waterfall_id = 0U;
+    priv->pan_waterfall_bind_pan_id = 0U;
     priv->pan_center_hz = 0.0;
     priv->iq_pan_id = 0U;
     priv->iq_sample_rate = 0;
     priv->iq_session_gen = 0;
-    priv->props[SMARTSDR_P_TX].seen = 0;
     smartsdr_state_unlock(priv);
 
     /* Whatever was half-read belonged to a connection that is gone. */
@@ -1198,7 +1202,12 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
 
         if (c != NULL)
         {
-            priv->pan_center_hz = strtod(c + 8, NULL) * 1e6;
+            double center_mhz;
+
+            if (smartsdr_status_as_double(c + 8, &center_mhz) && center_mhz > 0.0)
+            {
+                priv->pan_center_hz = center_mhz * 1e6;
+            }
         }
     }
 
@@ -1244,7 +1253,8 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
         int bind_matches = (priv->pan_waterfall_bind_pan_id != 0U
                             && (uint32_t)pan_ul
                             == priv->pan_waterfall_bind_pan_id);
-        int infer_pan = (priv->slice_pan_id == 0U
+        int infer_pan = (!priv->own_slice
+                         && priv->slice_pan_id == 0U
                          && priv->pan_waterfall_bind_pan_id == 0U);
 
         if (!pan_matches && !bind_matches && !infer_pan)
@@ -1454,7 +1464,7 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     }
 
     smartsdr_slice_props_absorb(priv, (int)slice, s);
-    if (slice != priv->slicenum)
+    if ((priv->own_slice && !priv->own_slice_bound) || slice != priv->slicenum)
     {
         smartsdr_state_unlock(priv);
         return RIG_OK;
@@ -1465,14 +1475,24 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
     if (p != NULL)
     {
-        uint32_t np = (uint32_t)strtoul(p + 5, NULL, 0);
+        char *pan_end;
+        unsigned long long np = strtoull(p + 5, &pan_end, 0);
 
-        if (np != priv->slice_pan_id)
+        if (pan_end != p + 5 && np <= UINT32_MAX
+                && (*pan_end == ' ' || *pan_end == '\0'
+                    || *pan_end == '\r' || *pan_end == '\n'))
         {
-            priv->slice_waterfall_id = 0U;
-        }
+            if ((uint32_t)np != priv->slice_pan_id)
+            {
+                priv->slice_waterfall_id = 0U;
+                if (priv->iq_pan_id == 0U)
+                {
+                    priv->pan_center_hz = 0.0;
+                }
+            }
 
-        priv->slice_pan_id = np;
+            priv->slice_pan_id = (uint32_t)np;
+        }
     }
 
     if (priv->props[SMARTSDR_P_RF_FREQUENCY].seen)
@@ -1564,6 +1584,21 @@ static int smartsdr_reestablish(RIG *rig)
         return retval;
     }
 
+    if (priv->own_slice)
+    {
+        char resp[SMARTSDR_RESP_LEN];
+
+        (void)smartsdr_transaction_resp(rig, "ping", resp, sizeof(resp));
+        retval = smartsdr_ensure_slice(rig);
+
+        if (retval != RIG_OK)
+        {
+            smartsdr_control_stop(rig);
+            network_close(rp);
+            return retval;
+        }
+    }
+
     /* The radio drops a client that stops pinging, so the rebuilt session
      * needs a keepalive. The one from the old session runs until the rig is
      * closed and pings the new socket just as well, so one is started here
@@ -1583,6 +1618,7 @@ static int smartsdr_reestablish(RIG *rig)
              * would stop it then, but a function that reports failure should
              * not leave a thread running behind it. */
             smartsdr_control_stop(rig);
+            network_close(rp);
             return -RIG_EINTERNAL;
         }
     }

@@ -35,6 +35,12 @@ They predate the `slice` setting and keep working unchanged, so existing
 configurations need no edits; 23013 is the one to use for anything new. A
 per-slice model behaves exactly as 23013 with the matching `slice` setting.
 
+Model **23014** (`FlexRadio (Receive IQ)`) is for an application that needs an
+independent station-owned slice and panadapter for IQ reception. It never binds
+to another client's slice or infers another client's panadapter: on open and
+reconnect it adopts the slice the radio gave this connection (if present) or
+creates a new slice, taking whichever letter the radio assigns.
+
 Slices are created and destroyed at runtime on the radio. If the slice is not
 there when you open, `slice_missing` decides what happens:
 

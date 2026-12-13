@@ -496,13 +496,21 @@ int smartsdr_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
         char cmd[32];
         int retval;
 
+        smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv))
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+        int slicenum = priv->slicenum;
+        smartsdr_state_unlock(priv);
         SNPRINTF(cmd, sizeof(cmd), "slice %s %d", status ? "lock" : "unlock",
-                 priv->slicenum);
+                 slicenum);
         retval = smartsdr_transaction(rig, cmd);
 
         if (retval == RIG_OK)
         {
-            smartsdr_prop_record(priv, idx, status ? "1" : "0");
+            smartsdr_prop_record(priv, slicenum, idx, status ? "1" : "0");
         }
 
         RETURNFUNC(retval);
@@ -597,17 +605,19 @@ static int antenna_slice(const struct smartsdr_priv_data *priv, vfo_t vfo)
 {
     if (vfo == RIG_VFO_TX)
     {
-        return smartsdr_ptt_slice(priv);
+        int tx = smartsdr_ptt_slice(priv);
+        return tx >= 0 ? tx : -RIG_ENAVAIL;
     }
 
     switch (smartsdr_vfo_is_sub(vfo))
     {
     case 0:
-        return priv->slicenum;
+        return smartsdr_main_slice_bound(priv) ? priv->slicenum : -RIG_ENAVAIL;
     case 1:
     {
         int sub = smartsdr_effective_tx_slice(priv);
-        return sub >= 0 && sub != priv->slicenum ? sub : -RIG_ENAVAIL;
+        return sub >= 0 && (!smartsdr_main_slice_bound(priv)
+                            || sub != priv->slicenum) ? sub : -RIG_ENAVAIL;
     }
     default:
         return -RIG_EINVAL;
@@ -732,12 +742,14 @@ int smartsdr_get_ant(RIG *rig, vfo_t vfo, ant_t ant, value_t *option,
     else
     {
         int tx = smartsdr_ptt_slice(priv);
-        int rx = vfo == RIG_VFO_TX ? priv->slicenum : slice;
-        if (priv->slices[rx].in_use)
+        int rx = vfo == RIG_VFO_TX
+                 ? (smartsdr_main_slice_bound(priv) ? priv->slicenum : -1)
+                 : slice;
+        if (rx >= 0 && priv->slices[rx].in_use)
         {
             *ant_rx = reported_antenna(priv, &priv->slices[rx].rxant);
         }
-        if (priv->slices[tx].in_use)
+        if (tx >= 0 && priv->slices[tx].in_use)
         {
             *ant_tx = reported_antenna(priv, &priv->slices[tx].txant);
         }
