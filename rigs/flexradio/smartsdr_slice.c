@@ -64,6 +64,7 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
             priv->slice_waterfall_id = 0U;
             priv->pan_waterfall_bind_pan_id = 0U;
             priv->iq_pan_id = 0U;
+            priv->iq_center_pending = 0;
             priv->pan_center_hz = 0.0;
             smartsdr_props_clear_slice(priv);
         }
@@ -822,6 +823,8 @@ static void bind_slice_state(struct smartsdr_priv_data *priv, int slice)
         priv->own_slice_bound = 1;
     }
     smartsdr_props_clear_slice(priv);
+    priv->initial_slice_freq_hz = priv->slices[slice].freq_hz;
+    priv->slice_user_tuned = 0;
     if (priv->slices[slice].freq_hz > 0.0)
     {
         smartsdr_slice_set_freq(priv, (freq_t)priv->slices[slice].freq_hz);

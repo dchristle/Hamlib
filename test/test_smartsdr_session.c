@@ -1991,6 +1991,8 @@ static void assert_no_published_rx_stream(struct smartsdr_priv_data *priv)
     TEST_CHECK(priv->iq_pan_id == 0U);
     TEST_CHECK(priv->iq_sample_rate == 0);
     TEST_CHECK(priv->iq_session_gen == 0);
+    TEST_CHECK(priv->iq_stream == NULL);
+    TEST_CHECK(priv->iq_center_pending == 0);
     TEST_CHECK(priv->pan_waterfall_bind_pan_id == 0U);
     smartsdr_state_unlock(priv);
 }
@@ -2046,6 +2048,65 @@ static void test_receive_iq_slice_loss_during_pan_bind_unwinds_and_fails(void)
     TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000010"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "display pan remove 0x40000001"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 center="));
+    assert_no_published_rx_stream(priv);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_receive_iq_slice_loss_during_initial_center_unwinds_and_fails(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    struct smartsdr_priv_data *priv;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *iq = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    m.slice_status[0] = '\0';
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice all",
+        "slice 1 in_use=1 RF_frequency=14.074000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=DIGU pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub slice 1",
+        "slice 1 in_use=1 RF_frequency=14.074000 client_handle=0x"
+        SMARTSDR_MOCK_HANDLE " index_letter=B mode=DIGU pan=0x40000001 "
+        "tx=1 active=1 rxant=ANT1 txant=ANT1 tx_ant_list=ANT1,ANT2", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "sub pan all",
+        "display pan 0x40000001 center=14.100000 bandwidth=0.200000", 0, 0);
+    smartsdr_mock_reply(&m, "stream create", "0x84000011");
+
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    priv = priv_of(rig);
+
+    /* Slice B is lost during the initial pan centering transaction at the end
+     * of smartsdr_stream_open_locked(). */
+    smartsdr_mock_on_cmd_status(
+        &m, "display pan set 0x40000001 center=", "slice 1 in_use=0", 0, 0);
+    smartsdr_mock_on_cmd_status(
+        &m, "display pan set 0x40000001 center=",
+        "slice 1 in_use=1 RF_frequency=21.074000 client_handle=0xDEADBEEF "
+        "index_letter=B mode=USB pan=0x40000001 tx=1 active=1", 0, 0);
+
+    smartsdr_mock_forget(&m);
+    cfg->type = RIG_STREAM_TYPE_IQ_RX;
+    cfg->format = RIG_STREAM_FORMAT_IQ_CF32;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+    TEST_CHECK(rig_stream_open(rig, cfg, &iq) == -RIG_ENAVAIL);
+    TEST_CHECK(iq == NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000001 center=14.074000"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000011"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan remove 0x40000001"));
     assert_no_published_rx_stream(priv);
 
     rig_stream_config_free(cfg);
@@ -2309,6 +2370,7 @@ TEST_LIST =
     { "receive_iq_unbound_after_slice_removal_fails_safely", test_receive_iq_unbound_after_slice_removal_fails_safely },
     { "receive_iq_slice_loss_during_open_iq_skips_dax_and_fails", test_receive_iq_slice_loss_during_open_iq_skips_dax_and_fails },
     { "receive_iq_slice_loss_during_pan_bind_unwinds_and_fails", test_receive_iq_slice_loss_during_pan_bind_unwinds_and_fails },
+    { "receive_iq_slice_loss_during_initial_center_unwinds_and_fails", test_receive_iq_slice_loss_during_initial_center_unwinds_and_fails },
     { "receive_iq_slice_loss_during_failed_panafall_skips_fallbacks", test_receive_iq_slice_loss_during_failed_panafall_skips_fallbacks },
     { "receive_iq_borrowed_pan_change_during_open_unwinds_and_reopens", test_receive_iq_borrowed_pan_change_during_open_unwinds_and_reopens },
     { "receive_iq_slice_loss_during_pan_bind_removes_created_pan", test_receive_iq_slice_loss_during_pan_bind_removes_created_pan },
