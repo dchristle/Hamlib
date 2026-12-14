@@ -407,6 +407,10 @@ int smartsdr_control_start(RIG *rig)
     priv->iq_pan_id = 0U;
     priv->iq_sample_rate = 0;
     priv->iq_session_gen = 0;
+    priv->iq_stream = NULL;
+    priv->iq_center_pending = 0;
+    priv->initial_slice_freq_hz = 0.0;
+    priv->slice_user_tuned = 0;
     smartsdr_state_unlock(priv);
 
     /* Whatever was half-read belonged to a connection that is gone. */
@@ -1171,18 +1175,22 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
 
     /* DAX-IQ is referenced to the panadapter centre rather than the slice
      * frequency; they differ whenever the slice is not centred in its pan. */
-    if ((priv->slice_pan_id != 0U && (uint32_t)pan_ul == priv->slice_pan_id)
-            || (priv->iq_pan_id != 0U && (uint32_t)pan_ul == priv->iq_pan_id))
     {
-        const char *c = strstr(sub, " center=");
+        uint32_t target_pan = priv->iq_pan_id != 0U
+                              ? priv->iq_pan_id : priv->slice_pan_id;
 
-        if (c != NULL)
+        if (target_pan != 0U && (uint32_t)pan_ul == target_pan)
         {
-            double center_mhz;
+            const char *c = strstr(sub, " center=");
 
-            if (smartsdr_status_as_double(c + 8, &center_mhz) && center_mhz > 0.0)
+            if (c != NULL)
             {
-                priv->pan_center_hz = center_mhz * 1e6;
+                double center_mhz;
+
+                if (smartsdr_status_as_double(c + 8, &center_mhz) && center_mhz > 0.0)
+                {
+                    priv->pan_center_hz = center_mhz * 1e6;
+                }
             }
         }
     }
@@ -1475,6 +1483,10 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     {
         mirror_freq = 1;
         cache_freq = smartsdr_slice_freq(priv);
+        if (priv->initial_slice_freq_hz <= 0.0 && cache_freq > 0.0)
+        {
+            priv->initial_slice_freq_hz = (double)cache_freq;
+        }
     }
 
     if (priv->props[SMARTSDR_P_MODE].seen)

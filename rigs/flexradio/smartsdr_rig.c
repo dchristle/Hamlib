@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
@@ -91,6 +92,16 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     if (smartsdr_main_slice_bound(priv))
     {
         smartsdr_slice_set_freq(priv, freq);
+        if (priv->iq_pan_id != 0U)
+        {
+            priv->slice_user_tuned = 1;
+        }
+        else
+        {
+            priv->slice_user_tuned =
+                (priv->initial_slice_freq_hz <= 0.0
+                 || fabs((double)freq - priv->initial_slice_freq_hz) >= 1.0);
+        }
     }
     smartsdr_state_unlock(priv);
 

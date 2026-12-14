@@ -240,6 +240,10 @@ struct smartsdr_priv_data
     uint32_t iq_pan_id;                 /* pan the open IQ RX stream binds to, 0 = none */
     int iq_sample_rate;                 /* sample rate of that IQ RX stream */
     uint64_t iq_session_gen;            /* session generation that bound iq_pan_id */
+    struct smartsdr_stream_state *iq_stream; /* identity of open IQ RX stream */
+    int iq_center_pending;              /* force-center on the next RX slice tune */
+    double initial_slice_freq_hz;       /* first RF_frequency reported for bound slice */
+    uint8_t slice_user_tuned;           /* application tuned bound slice off initial freq */
     /* Set once when the radio stops answering; the stream threads poll it so
      * a reader gets an error instead of waiting forever. */
     HAMLIB_ATOMIC int session_lost;
