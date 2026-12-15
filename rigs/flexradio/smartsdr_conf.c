@@ -111,10 +111,9 @@ const struct confparams smartsdr_config_params[] =
     {
         TOK_VITA_PORT, "vita_port", "Radio's VITA-49 UDP port",
         "UDP port the radio receives transmit data on, and the port the "
-        "client prefers for its own socket. Every SmartSDR radio uses 4991, "
-        "so this is only worth changing where something else on the host "
-        "already holds that port -- a second client, or a test harness "
-        "standing in for the radio.",
+        "client prefers for its own socket. If the local port is busy, "
+        "the client automatically binds a free port. Change this setting "
+        "only if the radio listens on a different port.",
         "4991", RIG_CONF_NUMERIC, {.n = {1, 65535, 1}}
     },
     {

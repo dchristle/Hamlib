@@ -2041,7 +2041,6 @@ static int smartsdr_udp_open(RIG *rig)
     struct timeval tv;
 #endif
     socklen_t addrlen;
-    int reuse = 1;
 
     /* A teardown that has already decided to close cannot be joined while it
      * holds the lock, so it drops it. Claiming the socket in that window
@@ -2067,24 +2066,11 @@ static int smartsdr_udp_open(RIG *rig)
         return -RIG_EIO;
     }
 
-#ifdef SO_REUSEADDR
-
-    if (setsockopt(priv->udp_sock, SOL_SOCKET, SO_REUSEADDR,
-                   (const char *)&reuse, sizeof(reuse)) < 0)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: setsockopt SO_REUSEADDR failed: %s\n",
-                  __func__, strerror(errno));
-    }
-
-#endif
-
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    /* LAN: bind the radio's VITA port when free (same as Flex client libs)
-     * so the radio sends IQ/audio to the same port GUI clients use. The radio
-     * holds it itself, so this normally fails and the ephemeral bind below is
-     * what runs; see the vita_port token for why it is not simply 4991. */
+    /* Each client needs a distinct unicast endpoint. Allowing address
+     * reuse can bypass the ephemeral port fallback on a busy host. */
     addr.sin_port = htons((uint16_t)(priv->vita_port > 0 ? priv->vita_port
                                      : SMARTSDR_VITA_UDP_PORT));
 
