@@ -518,6 +518,11 @@ radio has no memory of them, so an application must reopen any stream it had
 open — which is exactly why they are failed rather than silently stalled.
 Control commands work again as soon as the session is back.
 
+**Client limit reached.** If the radio refuses `client gui` with
+`0xf3000001`, `rig_open()` returns `-RIG_ELIMIT`. A recently closed client
+can still occupy a slot briefly. Applications can retry after a delay or
+ask the operator to disconnect another client.
+
 **`client program` reports `0x10000002`.** The radio's program whitelist does
 not list Hamlib. This is not fatal and is treated as success.
 

@@ -639,6 +639,12 @@ static int smartsdr_send_command(RIG *rig, char *cmd_buf,
 
     rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR err=0x%x for '%s'\n", __func__,
               waiter.status, cmd_buf);
+
+    if (waiter.status == 0xf3000001U && strcmp(cmd_buf, "client gui") == 0)
+    {
+        return -RIG_ELIMIT;
+    }
+
     return smartsdr_status_to_rig_err(waiter.status);
 }
 
