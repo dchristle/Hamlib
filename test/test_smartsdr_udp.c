@@ -199,6 +199,61 @@ static uint64_t gaps_of(RIG *rig, rig_stream_t *st)
 /* Delivery                                                            */
 /* ================================================================== */
 
+static void test_clients_register_distinct_udp_ports(void)
+{
+    struct smartsdr_mock m[2];
+    RIG *rig[2];
+    rig_stream_t *st[2];
+    uint16_t port[2];
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        smartsdr_mock_start(&m[i]);
+        TEST_ASSERT(m[i].started);
+        smartsdr_mock_reply(&m[i], "stream create", "0x84000000");
+        rig[i] = open_on_mock(&m[i]);
+
+        /* Each mock serves one client. Force contention for the first
+         * client's live port without depending on 4991 being free. */
+        if (i == 1)
+        {
+            char vita[8];
+
+            SNPRINTF(vita, sizeof(vita), "%u", (unsigned)port[0]);
+            TEST_ASSERT(rig_set_conf(rig[i], rig_token_lookup(rig[i], "vita_port"),
+                                     vita) == RIG_OK);
+        }
+
+        st[i] = open_stream(rig[i], RIG_STREAM_TYPE_AUDIO_RX, AUDIO_RATE, 2,
+                            RIG_STREAM_FORMAT_PCM_F32);
+        TEST_ASSERT(st[i] != NULL);
+        TEST_ASSERT(smartsdr_mock_wait_udp(&m[i], 2000));
+        pthread_mutex_lock(&m[i].lock);
+        port[i] = m[i].udp_port;
+        pthread_mutex_unlock(&m[i].lock);
+        TEST_ASSERT(port[i] != 0);
+    }
+
+    TEST_CHECK(port[0] != port[1]);
+
+    for (i = 0; i < 2; i++)
+    {
+        smartsdr_mock_send_samples(&m[i], AUDIO_STREAM_ID, PCC_AUDIO_F32,
+                                   0, PKT_FLOATS);
+        TEST_CHECK(drain_until(rig[i], st[i], PKT_BYTES, 2000) == PKT_BYTES);
+    }
+
+    for (i = 0; i < 2; i++)
+    {
+        rig_stream_close(rig[i], st[i]);
+        rig_close(rig[i]);
+        rig_cleanup(rig[i]);
+        smartsdr_mock_stop(&m[i]);
+    }
+}
+
+
 void test_audio_samples_reach_the_reader(void)
 {
     struct smartsdr_mock m;
@@ -2740,6 +2795,7 @@ static void test_tx_cancel_while_waiting_on_session_mutex_drops_packet(void)
 TEST_LIST =
 {
     { "iq_samples_are_little_endian_and_normalised", test_iq_samples_are_little_endian_and_normalised },
+    { "clients_register_distinct_udp_ports", test_clients_register_distinct_udp_ports },
     { "audio_samples_reach_the_reader",     test_audio_samples_reach_the_reader },
     { "a_skipped_counter_is_a_sized_gap",   test_a_skipped_counter_is_a_sized_gap },
     { "losing_exactly_sixteen_cannot_be_seen", test_losing_exactly_sixteen_cannot_be_seen },

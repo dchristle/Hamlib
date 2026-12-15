@@ -89,7 +89,7 @@ connects.
 | `split_slice` | A–H | *(empty)* | Select the named transmit slice for split. Empty reuses a TX slice belonging to this client or creates one when split is enabled. |
 | `status_timeout` | ms | 0 | Treat a value the radio reported as stale after this long, so reads report it unavailable. 0 keeps values indefinitely, which suits a radio that pushes status changes. |
 | `liveness_timeout` | ms, 500–3600000 | 20000 | Silence from the radio for this long declares the session lost. See §10. |
-| `vita_port` | 1–65535 | 4991 | UDP port the radio receives transmit data on, and the port the client prefers for its own socket. Every radio uses 4991; change it only where something else on the host holds that port. |
+| `vita_port` | 1–65535 | 4991 | UDP port the radio receives transmit data on, and the port the client prefers for its own socket. If the local port is busy, the client automatically registers a free port. Change this setting only if the radio listens on a different port. |
 | `iq_center` | Hz, 0–3e11 | 0 | RF centre in Hz to hold the IQ panadapter at regardless of slice tuning. `0` centres on the slice at IQ stream open and follows when the slice leaves the usable span. Applies immediately to an open IQ stream and persists across stream reopen or reconnect. |
 | `tx_audio_source` | MIC/ACC/PC/DAX | MIC | What the radio modulates from, spelled as the radio names its own inputs. The radio holds the input selection and the DAX flag separately and they can contradict each other, so both are written together. Opening a transmit stream selects `DAX` for as long as it is open, because streamed audio is discarded otherwise. |
 
