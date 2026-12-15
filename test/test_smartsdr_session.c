@@ -87,6 +87,25 @@ static RIG *rig_on_mock(struct smartsdr_mock *m, rig_model_t model)
 }
 
 
+static void test_open_reports_client_limit(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
+    smartsdr_mock_fail(&m, "client gui", "F3000001");
+
+    TEST_CHECK(rig_open(rig) == -RIG_ELIMIT);
+    TEST_CHECK(smartsdr_mock_count(&m, "client gui") == 1);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "client program"));
+
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 /* A refused command in the open sequence has to abort the open. Handing back
  * a rig whose subscriptions never took would leave it accepting commands and
  * reporting stale state, which is worse than failing to open. */
@@ -94,6 +113,7 @@ void test_open_fails_when_a_step_is_refused(void)
 {
     struct smartsdr_mock m;
     RIG *rig;
+    int rc;
 
     smartsdr_mock_start(&m);
     TEST_ASSERT(m.started);
@@ -101,8 +121,9 @@ void test_open_fails_when_a_step_is_refused(void)
     rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
     smartsdr_mock_fail(&m, "sub slice", "50000001");
 
-    TEST_CHECK(rig_open(rig) != RIG_OK);
-    TEST_MSG("the open must not succeed when a step was refused");
+    rc = rig_open(rig);
+    TEST_CHECK(rc != RIG_OK);
+    TEST_CHECK(rc != -RIG_ELIMIT);
 
     rig_cleanup(rig);
     smartsdr_mock_stop(&m);
@@ -2421,6 +2442,7 @@ TEST_LIST =
     { "a_command_with_no_reply_times_out",    test_a_command_with_no_reply_times_out },
     { "a_reply_is_not_lost_when_it_arrives_at_once", test_a_reply_is_not_lost_when_it_arrives_at_once },
     { "a_late_reply_is_discarded",            test_a_late_reply_is_discarded },
+    { "open_reports_client_limit",            test_open_reports_client_limit },
     { "open_fails_when_a_step_is_refused",    test_open_fails_when_a_step_is_refused },
     { "slice_adopted_when_none_was_named",    test_slice_adopted_when_none_was_named },
     { "named_slice_is_not_swapped_for_another", test_named_slice_is_not_swapped_for_another },
