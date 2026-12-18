@@ -1818,7 +1818,8 @@ static int k3_get_dcd(RIG *rig, vfo_t vfo, dcd_t *dcd)
         }
     }
 
-    /* The IC flags can be invalid in BSET. Byte b bit 0 marks sub RX on. */
+    /* BSET can invalidate IC flags. Byte b bit 0 marks sub RX on
+     * (Elecraft G5, Table 4). */
     if ((status[2] & 0x40) || (sub && !(status[3] & 0x01)))
     {
         return -RIG_ENAVAIL;
@@ -2606,7 +2607,7 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
                 return -RIG_EINVAL;
             }
 
-            // K3S firmware before 5.35 only accepts the literal dB setting.
+            /* RA01 preserves the saved per-band ON level (Elecraft G5, RA). */
             int setting = val.i == 10 && priv->has_k3s_ra01 ? 1 : val.i;
             SNPRINTF(levelbuf, sizeof(levelbuf), "RA%02d", setting);
             break;
@@ -2698,7 +2699,7 @@ static int k3_read_smeter(RIG *rig, const char *command, size_t digits,
         return retval;
     }
 
-    /* The reference gives the generic SMnnnn reply for both receivers. */
+    /* The SM entry in Elecraft G5 shows SMnnnn for both receivers. */
     if (sub && reply[2] != '$')
     {
         prefix--;
@@ -2720,7 +2721,7 @@ static int k3_coarse_strength(RIG *rig, int raw)
 
     if ((RIG_IS_K3 || RIG_IS_K3S) && priv->k3_ext_lvl == K31)
     {
-        /* K31 reports S0 to S9, then twelve 5 dB steps above S9. */
+        /* K31 puts S9 at bar 9. K30 puts it at bar 6 (Elecraft G5, SM). */
         const cal_table_t extended = { 3, { { 0, -54 }, { 9, 0 }, { 21, 60 } } };
         return (int) rig_raw2val(raw, &extended);
     }

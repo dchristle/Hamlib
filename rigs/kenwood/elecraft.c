@@ -232,6 +232,7 @@ int elecraft_open(RIG *rig)
         if (err != RIG_OK) { return err; }
 
         rig_debug(RIG_DEBUG_TRACE, "%s: OM=%s\n", __func__, buf);
+        /* OM uses a fixed slot for the KRX3 option (Elecraft G5, OM). */
         priv->has_k3_sub_receiver = (RIG_IS_K3 || RIG_IS_K3S) && buf[6] == 'S';
         priv->has_kpa3 = false;
 
@@ -599,13 +600,14 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
 
     if ((RIG_IS_K3 || RIG_IS_K3S) && rvp == 'M')
     {
-        /* The IC squelch flags were introduced in K3 MCU 3.76. */
         struct kenwood_priv_data *priv = STATE(rig)->priv;
         const bool known_mcu = buf[2] == 'M' && strlen(bufptr) == 5
             && strspn(bufptr, "0123456789") == 2 && bufptr[2] == '.'
             && strspn(bufptr + 3, "0123456789") == 2
             && strcmp(bufptr, "99.99") != 0;
+        /* Before MCU 3.76, IC cannot report squelch (K3 firmware notes). */
         priv->has_k3_squelch_status = known_mcu && strcmp(bufptr, "03.76") >= 0;
+        /* The K3S RA01 alias arrived in MCU 5.35 (F4 change history). */
         priv->has_k3s_ra01 = known_mcu && strcmp(bufptr, "05.35") >= 0;
     }
 
