@@ -527,7 +527,10 @@ transaction_read:
     // little more robust about funky serial data. If the terminator is
     // printable(usually ';'), then there should be no nonprintables in the
     // message; if it isn't (usually '\r') then don't touch the message.
-    if (isprint(caps->cmdtrm))
+    const bool binary_status = (RIG_IS_K3 || RIG_IS_K3S)
+        && cmdstr && strcmp(cmdstr, "IC") == 0;
+
+    if (isprint(caps->cmdtrm) && !binary_status)
     {
         resp_len = remove_nonprint(buffer);
     }
