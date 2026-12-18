@@ -238,6 +238,7 @@ int elecraft_open(RIG *rig)
 
         // could also use K4; command
         priv->is_k3 = true;  // default to K3
+        priv->is_k3s = false;
 
         if (rig->caps->rig_model == RIG_MODEL_K4)
         {
@@ -599,10 +600,12 @@ static int elecraft_get_firmware_revision_level(RIG *rig, const char *cmd,
     {
         /* The IC squelch flags were introduced in K3 MCU 3.76. */
         struct kenwood_priv_data *priv = STATE(rig)->priv;
-        priv->has_k3_squelch_status = buf[2] == 'M' && strlen(bufptr) == 5
+        const bool known_mcu = buf[2] == 'M' && strlen(bufptr) == 5
             && strspn(bufptr, "0123456789") == 2 && bufptr[2] == '.'
             && strspn(bufptr + 3, "0123456789") == 2
-            && strcmp(bufptr, "03.76") >= 0 && strcmp(bufptr, "99.99") != 0;
+            && strcmp(bufptr, "99.99") != 0;
+        priv->has_k3_squelch_status = known_mcu && strcmp(bufptr, "03.76") >= 0;
+        priv->has_k3s_ra01 = known_mcu && strcmp(bufptr, "05.35") >= 0;
     }
 
     /* Skip leading zero(s) as the revision number has the format of: "04.67" */

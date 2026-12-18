@@ -180,6 +180,7 @@ struct kenwood_priv_data
     bool is_k4hd;
     char elecraft_ai_mode;
     bool has_k3_squelch_status;
+    bool has_k3s_ra01;
     bool k4_stream_unusable;
     bool k4_marker_pending;
     const char *k4_raw_fence;

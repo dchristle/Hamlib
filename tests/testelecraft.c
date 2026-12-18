@@ -405,6 +405,106 @@ static int test_k3_dcd(void)
     return failed || peer.status != 0;
 }
 
+static int test_k3s_attenuator(void)
+{
+    static const char *commands[] =
+    {
+        "RA;", "RA;", "RA;", "RA;", "RA;", "RA;", "RA;",
+        "RA00;", "ID;", "RA05;", "ID;", "RA10;", "ID;", "RA15;", "ID;",
+        "RA01;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "RA00;", "RA01;", "RA05;", "RA10;", "RA15;", "RA02;", "RA0x;",
+        NULL, "ID017;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;",
+        NULL, "ID017;"
+    };
+    static const int readbacks[] = { 0, 10, 5, 10, 15, -RIG_EPROTO, -RIG_EPROTO };
+    static const int settings[] = { 0, 5, 10, 15 };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3S);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+    priv->is_k3s = true;
+
+    for (size_t i = 0; i < sizeof(readbacks) / sizeof(readbacks[0]); i++)
+    {
+        value_t level = { .i = -1 };
+        int retval = rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, &level);
+        int expected = readbacks[i];
+
+        if (retval != (expected < 0 ? expected : RIG_OK)
+                || level.i != (expected < 0 ? -1 : expected))
+        {
+            fprintf(stderr, "K3S ATT reply %s: result %d, level %d\n",
+                    responses[i], retval, level.i);
+            failed = 1;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++)
+    {
+        value_t level = { .i = settings[i] };
+
+        if (rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, level) != RIG_OK)
+        {
+            fprintf(stderr, "K3S ATT set %d dB failed\n", level.i);
+            failed = 1;
+        }
+    }
+
+    priv->has_k3s_ra01 = true;
+    value_t ten_db = { .i = 10 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, ten_db) != RIG_OK;
+
+    value_t invalid = { .i = 7 };
+    failed |= rig_set_level(rig, RIG_VFO_CURR, RIG_LEVEL_ATT, invalid)
+              != -RIG_EINVAL;
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
+}
+
 static int test_k3_agc_and_nb(void)
 {
     static const char *commands[] =
@@ -4212,6 +4312,12 @@ int main(void)
     }
 
     if (test_k3_dcd() != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3s_attenuator() != 0)
     {
         failed = 1;
         goto cleanup;
