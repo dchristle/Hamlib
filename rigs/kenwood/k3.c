@@ -2683,6 +2683,29 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
     return kenwood_transaction(rig, levelbuf, NULL, 0);
 }
 
+static int k3_read_smeter(RIG *rig, const char *command, size_t digits,
+                         int *reading)
+{
+    char reply[16];
+    size_t prefix = strlen(command);
+    int retval = kenwood_safe_transaction(rig, command, reply, sizeof(reply),
+                                         prefix + digits);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    if (strncmp(reply, command, prefix) != 0
+            || strspn(reply + prefix, "0123456789") != digits)
+    {
+        return -RIG_EPROTO;
+    }
+
+    *reading = atoi(reply + prefix);
+    return RIG_OK;
+}
+
 /*
  * Handle S-meter (SM, SMH) level locally and pass rest to kenwood_get_level()
  */
@@ -2706,6 +2729,9 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         float firmware_have;
         float firmware_need;
 
+    case RIG_LEVEL_RAWSTR:
+        return k3_read_smeter(rig, "SM", 4, &val->i);
+
     case RIG_LEVEL_STRENGTH:
         /* As of FW rev 4.37 the K3 supports an 'SMH' command that
          * offers a higher resolution, 0-100 (mine went to 106),
@@ -2721,31 +2747,27 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
         {
             cal_table_t str_cal = K3_SM_CAL;
 
-            retval = kenwood_safe_transaction(rig, "SM", levelbuf, sizeof(levelbuf), 6);
+            retval = k3_read_smeter(rig, "SM", 4, &lvl);
 
             if (retval != RIG_OK)
             {
                 return retval;
             }
 
-            sscanf(levelbuf + 2, "%d", &val->i);  /* rawstr */
-
-            val->i = (int) rig_raw2val(val->i, &str_cal);
+            val->i = (int) rig_raw2val(lvl, &str_cal);
         }
         else
         {
             cal_table_t str_cal = K3_SMH_CAL;
 
-            retval = kenwood_safe_transaction(rig, "SMH", levelbuf, sizeof(levelbuf), 6);
+            retval = k3_read_smeter(rig, "SMH", 3, &lvl);
 
             if (retval != RIG_OK)
             {
                 return retval;
             }
 
-            sscanf(levelbuf + 3, "%d", &val->i);  /* rawstr */
-
-            val->i = (int) rig_raw2val(val->i, &str_cal);
+            val->i = (int) rig_raw2val(lvl, &str_cal);
         }
 
         break;

@@ -32,6 +32,7 @@
 #include "iofunc.h"
 #include "misc.h"
 #include "../rigs/kenwood/kenwood.h"
+#include "../rigs/kenwood/elecraft.h"
 
 extern struct rig_caps k4_caps;
 extern struct rig_caps k3_caps;
@@ -1248,6 +1249,111 @@ cleanup:
     }
 
     return result;
+}
+
+struct k3_meter_case
+{
+    setting_t level;
+    vfo_t vfo;
+    char *revision;
+    int k3_mode;
+    int result;
+    int reading;
+};
+
+static int run_k3_meter_cases(const char *const *commands,
+                             const char *const *responses, size_t command_count,
+                             const struct k3_meter_case *cases, size_t case_count)
+{
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = command_count,
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    int failed = 0;
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    for (size_t i = 0; i < case_count; i++)
+    {
+        const struct k3_meter_case *test = &cases[i];
+        value_t level = { .i = 1234 };
+        priv->fw_rev = test->revision;
+        priv->k3_ext_lvl = test->k3_mode;
+        int retval = rig_get_level(rig, test->vfo, test->level, &level);
+
+        if (retval != test->result
+                || level.i != (test->result == RIG_OK ? test->reading : 1234))
+        {
+            fprintf(stderr, "K3 meter case %zu: expected %d/%d, got %d/%d\n",
+                    i, test->result, test->reading, retval, level.i);
+            failed = 1;
+        }
+    }
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    return failed || peer.status != 0;
+}
+
+static int test_k3_meter_payloads(void)
+{
+    static const char *commands[] = { "SM;", "SM;", "SM;", "SMH;", "SMH;", "SMH;" };
+    static const char *responses[] =
+    {
+        "SM0001;", "SM00x1;", "SM0+01;", "SMH011;", "SMHabc;", "SMH-12;"
+    };
+    static const struct k3_meter_case cases[] =
+    {
+        { RIG_LEVEL_RAWSTR, RIG_VFO_A, "4.36", K30, RIG_OK, 1 },
+        { RIG_LEVEL_RAWSTR, RIG_VFO_A, "4.36", K30, -RIG_EPROTO },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K30, -RIG_EPROTO },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "5.67", K30, RIG_OK, -39 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "5.67", K30, -RIG_EPROTO },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "5.67", K30, -RIG_EPROTO }
+    };
+
+    return run_k3_meter_cases(commands, responses,
+                              sizeof(commands) / sizeof(commands[0]),
+                              cases, sizeof(cases) / sizeof(cases[0]));
 }
 
 static int run_meter_case(const char *name, setting_t level,
@@ -4312,6 +4418,12 @@ int main(void)
     }
 
     if (test_k3_dcd() != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (test_k3_meter_payloads() != 0)
     {
         failed = 1;
         goto cleanup;
