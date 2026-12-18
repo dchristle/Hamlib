@@ -178,6 +178,7 @@ struct kenwood_priv_data
     bool is_k4;
     bool is_k4d;
     bool is_k4hd;
+    char elecraft_ai_mode;
     bool has_k3_squelch_status;
     bool k4_stream_unusable;
     bool k4_marker_pending;

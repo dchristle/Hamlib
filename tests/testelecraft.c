@@ -240,6 +240,83 @@ static void *run_peer(void *arg)
     return NULL;
 }
 
+static int run_k3_ai_restore_case(bool restore)
+{
+    static const char *commands[] =
+    {
+        "ID;", "K2;", "K22;", "OM;", "K2;", "K3;", "RVM;", "RVD;", "RVA;",
+        "RVR;", "RVF;", "AI;", "AI0;", "ID;", "K20;", "ID;", "AI2;", "ID;"
+    };
+    static const char *responses[] =
+    {
+        "ID017;", "K20;", NULL, "OM AP----------;", "K22;", "K30;",
+        "RVM05.67;", "RVD02.88;", "RVA99.99;", "RVR99.99;", "RVF01.26;",
+        "AI2;", NULL, "ID017;", NULL, "ID017;", NULL, "ID017;"
+    };
+    struct peer_case peer =
+    {
+        .commands = commands,
+        .responses = responses,
+        .count = sizeof(commands) / sizeof(commands[0]) - (restore ? 0 : 2),
+        .status = -1,
+        .check_eof = true
+    };
+    int sockets[2];
+    pthread_t thread;
+    RIG *rig = rig_init(RIG_MODEL_K3);
+
+    if (!rig)
+    {
+        return 1;
+    }
+
+    if (open_test_connection(sockets) != 0)
+    {
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    peer.fd = sockets[1];
+
+    if (bound_peer_reads(peer.fd) != 0
+            || pthread_create(&thread, NULL, run_peer, &peer) != 0)
+    {
+        close_test_socket(sockets[0]);
+        close_test_socket(sockets[1]);
+        rig_cleanup(rig);
+        return 1;
+    }
+
+    STATE(rig)->comm_state = 1;
+    STATE(rig)->auto_power_on = 0;
+    STATE(rig)->auto_power_off = 0;
+    RIGPORT(rig)->fd = sockets[0];
+    RIGPORT(rig)->type.rig = RIG_PORT_NETWORK;
+    RIGPORT(rig)->timeout = 500;
+    RIGPORT(rig)->retry = 0;
+    rig_set_current_vfo_state(rig, RIG_VFO_A);
+
+    const int saved_no_restore_ai = no_restore_ai;
+    no_restore_ai = !restore;
+    const int opened = rig->caps->rig_open(rig);
+    const int closed = opened == RIG_OK ? rig->caps->rig_close(rig) : opened;
+    no_restore_ai = saved_no_restore_ai;
+
+    STATE(rig)->comm_state = 0;
+    RIGPORT(rig)->fd = -1;
+    close_scripted_peer(sockets, thread);
+    rig_cleanup(rig);
+
+    if (opened != RIG_OK || closed != RIG_OK || peer.status != 0)
+    {
+        fprintf(stderr, "K3 AI restore %d: open %d, close %d, peer %d\n",
+                restore, opened, closed, peer.status);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int test_k3_dcd(void)
 {
     static const char *commands[] = { "IC;", "IC;", "IC;", "IC;", "IC;", "IC;" };
@@ -4123,6 +4200,12 @@ int main(void)
 
     if (run_case("transmit-split-on", "FR0;", "FT1;", "TQ1;", RIG_OK,
                  RIG_VFO_B, RIG_VFO_MAIN, RIG_VFO_B) != 0)
+    {
+        failed = 1;
+        goto cleanup;
+    }
+
+    if (run_k3_ai_restore_case(true) || run_k3_ai_restore_case(false))
     {
         failed = 1;
         goto cleanup;
