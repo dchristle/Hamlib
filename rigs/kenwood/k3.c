@@ -2686,17 +2686,25 @@ static int k3_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
 static int k3_read_smeter(RIG *rig, const char *command, size_t digits,
                          int *reading)
 {
-    char reply[16];
+    char reply[16] = "";
     size_t prefix = strlen(command);
-    int retval = kenwood_safe_transaction(rig, command, reply, sizeof(reply),
-                                         prefix + digits);
+    const bool sub = strcmp(command, "SM$") == 0;
+    int retval = sub ? kenwood_transaction(rig, command, reply, sizeof(reply))
+                     : kenwood_safe_transaction(rig, command, reply,
+                                                sizeof(reply), prefix + digits);
 
     if (retval != RIG_OK)
     {
         return retval;
     }
 
-    if (strncmp(reply, command, prefix) != 0
+    /* The reference gives the generic SMnnnn reply for both receivers. */
+    if (sub && reply[2] != '$')
+    {
+        prefix--;
+    }
+
+    if (strlen(reply) != prefix + digits || strncmp(reply, command, prefix) != 0
             || strspn(reply + prefix, "0123456789") != digits)
     {
         return -RIG_EPROTO;
@@ -2721,6 +2729,44 @@ static int k3_coarse_strength(RIG *rig, int raw)
     return (int) rig_raw2val(raw, &basic);
 }
 
+static int k3_get_sub_smeter(RIG *rig, setting_t level, value_t *val)
+{
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
+    char status[4];
+    int raw;
+
+    if (!priv->has_k3_sub_receiver)
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    int retval = kenwood_safe_transaction(rig, "SB", status, sizeof(status), 3);
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    if (status[2] == '0')
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    if (status[2] != '1')
+    {
+        return -RIG_EPROTO;
+    }
+
+    retval = k3_read_smeter(rig, "SM$", 4, &raw);
+
+    if (retval == RIG_OK)
+    {
+        val->i = level == RIG_LEVEL_RAWSTR ? raw : k3_coarse_strength(rig, raw);
+    }
+
+    return retval;
+}
+
 /*
  * Handle S-meter (SM, SMH) level locally and pass rest to kenwood_get_level()
  */
@@ -2737,6 +2783,12 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
     if (!val)
     {
         return -RIG_EINVAL;
+    }
+
+    if ((RIG_IS_K3 || RIG_IS_K3S) && (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
+            && (level == RIG_LEVEL_RAWSTR || level == RIG_LEVEL_STRENGTH))
+    {
+        return k3_get_sub_smeter(rig, level, val);
     }
 
     switch (level)

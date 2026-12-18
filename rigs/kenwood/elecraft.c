@@ -232,6 +232,7 @@ int elecraft_open(RIG *rig)
         if (err != RIG_OK) { return err; }
 
         rig_debug(RIG_DEBUG_TRACE, "%s: OM=%s\n", __func__, buf);
+        priv->has_k3_sub_receiver = (RIG_IS_K3 || RIG_IS_K3S) && buf[6] == 'S';
         priv->has_kpa3 = false;
 
         if (strstr(buf, "P")) { priv->has_kpa3 = 1; }

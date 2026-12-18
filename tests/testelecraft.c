@@ -1263,7 +1263,8 @@ struct k3_meter_case
 
 static int run_k3_meter_cases(const char *const *commands,
                              const char *const *responses, size_t command_count,
-                             const struct k3_meter_case *cases, size_t case_count)
+                             const struct k3_meter_case *cases, size_t case_count,
+                             bool sub_installed)
 {
     struct peer_case peer =
     {
@@ -1309,6 +1310,8 @@ static int run_k3_meter_cases(const char *const *commands,
 
     struct kenwood_priv_data *priv = STATE(rig)->priv;
 
+    priv->has_k3_sub_receiver = sub_installed;
+
     for (size_t i = 0; i < case_count; i++)
     {
         const struct k3_meter_case *test = &cases[i];
@@ -1353,7 +1356,7 @@ static int test_k3_meter_payloads(void)
 
     return run_k3_meter_cases(commands, responses,
                               sizeof(commands) / sizeof(commands[0]),
-                              cases, sizeof(cases) / sizeof(cases[0]));
+                              cases, sizeof(cases) / sizeof(cases[0]), false);
 }
 
 static int test_k3_coarse_meter_modes(void)
@@ -1380,7 +1383,38 @@ static int test_k3_coarse_meter_modes(void)
 
     return run_k3_meter_cases(commands, responses,
                               sizeof(commands) / sizeof(commands[0]),
-                              cases, sizeof(cases) / sizeof(cases[0]));
+                              cases, sizeof(cases) / sizeof(cases[0]), false);
+}
+
+static int test_k3_sub_meter(void)
+{
+    static const char *commands[] =
+    {
+        "SMH;", "SB;", "SM$;", "SB;", "SM$;", "SB;", "SB;"
+    };
+    static const char *responses[] =
+    {
+        "SMH011;", "SB1;", "SM$0009;", "SB1;", "SM0013;", "SB0;", "SB2;"
+    };
+    static const struct k3_meter_case cases[] =
+    {
+        { RIG_LEVEL_STRENGTH, RIG_VFO_CURR, "5.67", K31, RIG_OK, -39 },
+        { RIG_LEVEL_RAWSTR, RIG_VFO_B, "5.67", K31, RIG_OK, 9 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_SUB, "5.67", K31, RIG_OK, 20 },
+        { RIG_LEVEL_RAWSTR, RIG_VFO_SUB, "5.67", K31, -RIG_ENAVAIL },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_B, "5.67", K31, -RIG_EPROTO }
+    };
+    static const struct k3_meter_case no_sub[] =
+    {
+        { RIG_LEVEL_RAWSTR, RIG_VFO_B, "5.67", K30, -RIG_ENAVAIL },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_SUB, "5.67", K30, -RIG_ENAVAIL }
+    };
+
+    return run_k3_meter_cases(commands, responses,
+                              sizeof(commands) / sizeof(commands[0]),
+                              cases, sizeof(cases) / sizeof(cases[0]), true)
+           || run_k3_meter_cases(NULL, NULL, 0,
+                                 no_sub, sizeof(no_sub) / sizeof(no_sub[0]), false);
 }
 
 static int run_meter_case(const char *name, setting_t level,
@@ -4450,7 +4484,8 @@ int main(void)
         goto cleanup;
     }
 
-    if (test_k3_meter_payloads() != 0 || test_k3_coarse_meter_modes() != 0)
+    if (test_k3_meter_payloads() != 0 || test_k3_coarse_meter_modes() != 0
+            || test_k3_sub_meter() != 0)
     {
         failed = 1;
         goto cleanup;
