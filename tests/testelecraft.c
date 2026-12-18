@@ -1356,6 +1356,33 @@ static int test_k3_meter_payloads(void)
                               cases, sizeof(cases) / sizeof(cases[0]));
 }
 
+static int test_k3_coarse_meter_modes(void)
+{
+    static const char *commands[] =
+    {
+        "SM;", "SM;", "SM;", "SM;", "SM;", "SM;", "SM;"
+    };
+    static const char *responses[] =
+    {
+        "SM0009;", "SM0001;", "SM0009;", "SM0013;", "SM0017;", "SM0021;",
+        "SM0021;"
+    };
+    static const struct k3_meter_case cases[] =
+    {
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K30, RIG_OK, 20 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K31, RIG_OK, -48 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K31, RIG_OK, 0 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K31, RIG_OK, 20 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K31, RIG_OK, 40 },
+        { RIG_LEVEL_STRENGTH, RIG_VFO_A, "4.36", K31, RIG_OK, 60 },
+        { RIG_LEVEL_RAWSTR, RIG_VFO_A, "4.36", K31, RIG_OK, 21 }
+    };
+
+    return run_k3_meter_cases(commands, responses,
+                              sizeof(commands) / sizeof(commands[0]),
+                              cases, sizeof(cases) / sizeof(cases[0]));
+}
+
 static int run_meter_case(const char *name, setting_t level,
                           const char *command,
                           const char *response, int expected_retval,
@@ -4423,7 +4450,7 @@ int main(void)
         goto cleanup;
     }
 
-    if (test_k3_meter_payloads() != 0)
+    if (test_k3_meter_payloads() != 0 || test_k3_coarse_meter_modes() != 0)
     {
         failed = 1;
         goto cleanup;

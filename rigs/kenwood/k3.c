@@ -2706,6 +2706,21 @@ static int k3_read_smeter(RIG *rig, const char *command, size_t digits,
     return RIG_OK;
 }
 
+static int k3_coarse_strength(RIG *rig, int raw)
+{
+    const struct kenwood_priv_data *priv = STATE(rig)->priv;
+
+    if ((RIG_IS_K3 || RIG_IS_K3S) && priv->k3_ext_lvl == K31)
+    {
+        /* K31 reports S0 to S9, then twelve 5 dB steps above S9. */
+        const cal_table_t extended = { 3, { { 0, -54 }, { 9, 0 }, { 21, 60 } } };
+        return (int) rig_raw2val(raw, &extended);
+    }
+
+    const cal_table_t basic = K3_SM_CAL;
+    return (int) rig_raw2val(raw, &basic);
+}
+
 /*
  * Handle S-meter (SM, SMH) level locally and pass rest to kenwood_get_level()
  */
@@ -2745,8 +2760,6 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
 
         if (firmware_have < firmware_need)
         {
-            cal_table_t str_cal = K3_SM_CAL;
-
             retval = k3_read_smeter(rig, "SM", 4, &lvl);
 
             if (retval != RIG_OK)
@@ -2754,7 +2767,7 @@ static int k3_get_level(RIG *rig, vfo_t vfo, setting_t level, value_t *val)
                 return retval;
             }
 
-            val->i = (int) rig_raw2val(lvl, &str_cal);
+            val->i = k3_coarse_strength(rig, lvl);
         }
         else
         {
