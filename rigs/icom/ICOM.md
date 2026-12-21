@@ -83,6 +83,7 @@ their ranges at runtime.
 | `net_tx_latency` | TX jitter buffer | 10–1000 ms | 150 |
 | `net_tx_enable` | Reserve a TX audio path | 0 / 1 | 1 |
 | `net_tx_frame_ms` | TX wire frame length | 5–100 ms | 20 |
+| `net_tx_lead_ms` | Experimental sender lead, latched at TX stream open for linear PCM. An expired packet fails the stream. | 0 (disabled), 100 or 200 ms | 0 |
 | `net_liveness_timeout` | Silence before the session is declared lost | 0 = never, else ≥ 1000 ms | 5000 |
 | `net_auto_reconnect` | Re-establish a lost session in the background | 0 / 1 | 0 |
 

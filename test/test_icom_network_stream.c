@@ -2253,7 +2253,7 @@ static void hold_tx_retry(void *ctx)
 enum retry_outcome
 {
     RETRY_RECOVER, RETRY_EXPIRE, RETRY_CLOSE, RETRY_FAIL, RETRY_REPLACE,
-    RETRY_AFTER_LOSS
+    RETRY_AFTER_LOSS, RETRY_LEAD_EXPIRE
 };
 
 static void check_tx_retry(enum retry_outcome outcome)
@@ -2280,7 +2280,8 @@ static void check_tx_retry(enum retry_outcome outcome)
 
     frame[sizeof(frame) - 1] = 0x27;
     mock_start(&mock);
-    RIG *rig = open_against_mock(&mock, NULL);
+    RIG *rig = open_against_mock(&mock, outcome == RETRY_LEAD_EXPIRE
+                                 ? "net_tx_lead_ms=100" : NULL);
     TEST_ASSERT(rig != NULL);
     struct rig_stream_state *state = STATE(rig)->stream_state;
     struct icom_network_session *session =
@@ -2305,6 +2306,9 @@ static void check_tx_retry(enum retry_outcome outcome)
         goto finish;
     }
 
+    /* Fragment two starts 682 samples into 48 kHz PCM. Hold it beyond its
+     * 14 ms playout deadline while the injected socket clock advances 1 ms. */
+    int64_t release_after = icom_network_now_ms() + 15;
     int pending = gate.fail_first ? -RIG_EIO : -RIG_ETIMEOUT;
     TEST_CHECK(rig_stream_drain(rig, tx, 0) == pending);
     TEST_CHECK(rig_stream_drain(rig, tx, 20) == pending);
@@ -2347,6 +2351,11 @@ static void check_tx_retry(enum retry_outcome outcome)
                 first + sizeof(frame)));
     }
 
+    if (outcome == RETRY_LEAD_EXPIRE)
+    {
+        while (icom_network_now_ms() < release_after) { hl_usleep(1000); }
+    }
+
     gate.release = 1;
 
     if (gate.fail_first)
@@ -2354,7 +2363,8 @@ static void check_tx_retry(enum retry_outcome outcome)
         TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, sizeof(frame) - first));
         TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
     }
-    else if (outcome == RETRY_RECOVER || outcome == RETRY_EXPIRE)
+    else if (outcome == RETRY_RECOVER || outcome == RETRY_EXPIRE
+             || outcome == RETRY_LEAD_EXPIRE)
     {
         int expected = outcome == RETRY_RECOVER ? RIG_OK : -RIG_EIO;
         TEST_CHECK(rig_stream_drain(rig, tx, 2000) == expected);
@@ -2451,6 +2461,8 @@ static void test_tx_retry_drain(void)
     check_tx_retry(RETRY_RECOVER);
     TEST_CASE("expire at deadline");
     check_tx_retry(RETRY_EXPIRE);
+    TEST_CASE("sender lead expires during socket retry");
+    check_tx_retry(RETRY_LEAD_EXPIRE);
     TEST_CASE("prior fragment failed");
     check_tx_retry(RETRY_AFTER_LOSS);
 }
@@ -3304,8 +3316,34 @@ static void test_tx_drain_succeeds_despite_audio_socket_receive_error(void)
     mock_stop(&mock);
 }
 
+static void test_tx_lead_partial_tail(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    /* Changing the next stream's configuration cannot change this generation. */
+    TEST_ASSERT(rig_set_conf(rig, TOK_NET_TX_LEAD_MS, "0") == RIG_OK);
+    int16_t pcm[4801];
+    for (int i = 0; i < 4801; ++i) { pcm[i] = (int16_t)i; }
+    size_t written = 0;
+    TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 100, NULL) == RIG_OK);
+    TEST_ASSERT(written == sizeof(pcm));
+    TEST_ASSERT(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(wait_for_tx_packets_and_bytes(&mock, 1, sizeof(pcm)));
+    TEST_CHECK(mock.audio_tx_bytes == (int)sizeof(pcm));
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 TEST_LIST =
 {
+    { "tx_lead_partial_tail", test_tx_lead_partial_tail },
     { "rig_open_close",            test_stream_rig_open_close },
     { "async_conf_is_harmless",    test_stream_async_conf_is_harmless },
     { "async_conf_survives_failed_open", test_stream_async_conf_survives_failed_open },

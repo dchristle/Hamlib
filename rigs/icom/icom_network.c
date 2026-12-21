@@ -46,6 +46,7 @@
 #include "stream_anchor.h"
 #include "stream_proto.h"
 #include "stream_time.h"
+#include "stream_tx_lead.h"
 
 /* The radio frames its own audio in 20 ms chunks for every codec; TX uses the
  * same duration by default (net_tx_frame_ms overrides). */
@@ -274,6 +275,9 @@ struct icom_network_stream_state
     struct rig_audio_codec_state *codec;
     pthread_t thread;
     HAMLIB_ATOMIC int running;  /* thread stop flag; read by the stream thread */
+    struct stream_tx_lead tx_lead;  /* TX worker, including synchronous retries */
+    int64_t tx_deadline_ms;
+    int64_t tx_attempt_ms;
     int tx_dispatch_status;   /* ring lock: OK idle, ETIMEOUT pending, EIO failed */
     unsigned tx_send_errors;  /* failed wire sends; first one is logged */
     HAMLIB_ATOMIC int fail_next_tx_encode; /* test fault for encode failure */
@@ -295,8 +299,7 @@ struct icom_network_stream_state
     size_t encode_buffer_length;
     size_t frame_bytes;      /* TX: bytes read per frame, in the stream's
                                 own format */
-    size_t native_frame_bytes; /* RX: bytes per sample frame of what is
-                                written to the ring (the backend format) */
+    size_t native_frame_bytes; /* bytes per sample frame in the backend format */
     uint64_t native_pos;     /* RX: samples produced so far in the backend's
                                 own domain, including concealed and marked
                                 losses; the time-anchor index */
@@ -623,7 +626,8 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
 
     while (got < frame_bytes && !icom_network_tx_stopped_locked(st)
             && icom_network_session_is_current(st->sess, st->generation, NULL)
-            && stream_ringbuf_wait_data_locked(rb, 100) == 0)
+            && stream_ringbuf_wait_data_locked(rb,
+                    st->tx_lead.lead_ms && got ? 1 : 100) == 0)
     {
         if (icom_network_tx_stopped_locked(st)
                 || !icom_network_session_is_current(st->sess, st->generation,
@@ -652,7 +656,8 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
         return 0;
     }
 
-    if (got == 0 || got >= frame_bytes) { return got; }
+    /* Padding a paced tail would advance the radio beyond the sample clock. */
+    if (st->tx_lead.lead_ms || got == 0 || got >= frame_bytes) { return got; }
 
     rig_debug(RIG_DEBUG_WARN,
               "%s: TX underrun, padded %zu of %zu bytes with silence\n",
@@ -704,7 +709,46 @@ static size_t icom_network_tx_encode(struct icom_network_stream_state *st,
 
 static int icom_network_tx_allow_send(void *ctx)
 {
-    return !icom_network_tx_stopped(ctx);
+    struct icom_network_stream_state *st = ctx;
+
+    if (icom_network_tx_stopped(st)) { return 0; }
+    if (!st->tx_lead.lead_ms) { return 1; }
+
+    /* The socket may have blocked since the previous attempt. */
+    st->tx_attempt_ms = icom_network_now_ms();
+    return st->tx_attempt_ms < st->tx_deadline_ms;
+}
+
+static int icom_network_tx_lead_ready(struct icom_network_stream_state *st,
+                                      size_t length, size_t offset)
+{
+    struct stream_tx_lead *lead = &st->tx_lead;
+    uint64_t first = lead->frames + offset / st->native_frame_bytes;
+    uint64_t end = lead->frames + length / st->native_frame_bytes;
+
+    while (!icom_network_tx_stopped(st) && !icom_network_stream_ended(st))
+    {
+        int64_t wait = stream_tx_lead_wait_range(lead, icom_network_now_ms(),
+                       st->wire_rate, first, end);
+
+        if (wait < 0)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: TX sender lead exhausted at frame %llu\n",
+                      __func__, (unsigned long long)first);
+            break;
+        }
+
+        if (!wait)
+        {
+            st->tx_deadline_ms = stream_tx_lead_deadline(lead, st->wire_rate, first);
+            return 1;
+        }
+
+        /* Bound cancellation latency while the next frame is ahead of time. */
+        hl_usleep((rig_useconds_t)(wait > 5 ? 5 : wait) * 1000);
+    }
+
+    return 0;
 }
 
 /* Send one wire frame as max-payload packets (a 1920-byte LPCM16 frame travels
@@ -724,13 +768,23 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
             chunk = ICOM_NETWORK_AUDIO_MAX_PAYLOAD;
         }
 
+        if (st->tx_lead.lead_ms && !icom_network_tx_lead_ready(st, length, off))
+        {
+            return -RIG_ENAVAIL;
+        }
+
         int sent = icom_network_audio_tx_send(st->sess, st->generation,
                                               st->tx_epoch, wire + off, chunk,
                                               icom_network_tx_allow_send, st);
 
-        if (sent == -RIG_ENAVAIL)
+        if (sent == -RIG_ENAVAIL || (sent < 0 && st->tx_lead.lead_ms))
         {
             return -RIG_ENAVAIL;
+        }
+
+        if (st->tx_lead.lead_ms)
+        {
+            stream_tx_lead_admitted(&st->tx_lead, st->tx_attempt_ms);
         }
 
         if (sent < 0)
@@ -757,6 +811,11 @@ static int icom_network_tx_send_fragments(struct icom_network_stream_state *st,
         }
 
         off += chunk;
+    }
+
+    if (st->tx_lead.lead_ms)
+    {
+        st->tx_lead.frames += length / st->native_frame_bytes;
     }
 
     return status;
@@ -789,7 +848,7 @@ static void *icom_network_tx_thread(void *arg)
 
         if (got == 0) { continue; }  /* nothing produced; the ping keeps it up */
 
-        enc_bytes = icom_network_tx_encode(st, frame_bytes, &wire);
+        enc_bytes = icom_network_tx_encode(st, got, &wire);
 
         if (enc_bytes == 0)
         {
@@ -930,7 +989,7 @@ static int icom_network_stream_setup(RIG *rig, struct rig_stream *stream,
      * payload needs nothing done to it in either direction. */
     st->passthrough = icom_network_codec_is_lpcm(net_codec);
     st->wire_frame_bytes = (size_t)wire_sb * (size_t)st->wire_channels;
-    /* What an RX stream writes to the ring: the wire bytes as they are for
+    /* Backend ring format: the wire bytes as they are for
      * I/Q and linear PCM, the decoded 16-bit pivot otherwise. */
     st->native_frame_bytes = stream_type_is_iq(stream->type)
                              ? ICOM_NETWORK_IQ_FRAME_BYTES
@@ -1024,6 +1083,13 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
         return ret;
     }
 
+    if (stream_type_is_tx(stream->type)
+            && icom_network_check_tx_geometry(priv->net_tx_lead_ms,
+                    priv->net_tx_frame_ms) != RIG_OK)
+    {
+        return -RIG_ECONF;
+    }
+
     st = calloc(1, sizeof(*st));
 
     if (st == NULL)
@@ -1034,6 +1100,7 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     st->rig = rig;
     st->stream = stream;
     st->sess = sess;
+    st->tx_lead.lead_ms = priv->net_tx_lead_ms;
 
     ret = icom_network_stream_setup(rig, stream, st);
 
@@ -1041,6 +1108,12 @@ static int icom_network_stream_open(RIG *rig, struct rig_stream *stream)
     {
         icom_network_stream_state_free(st);
         return ret;
+    }
+
+    if (stream_type_is_tx(stream->type) && st->tx_lead.lead_ms && !st->passthrough)
+    {
+        icom_network_stream_state_free(st);
+        return -RIG_ECONF;
     }
 
     /* Join the session's audio flow, starting it if this is the first stream.
