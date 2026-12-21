@@ -486,8 +486,8 @@ static void stop_iq_stream(struct stream_ctx *ctx)
 }
 
 
-/* Create the shared UDP socket for VITA-49 data (port 4991). */
-static int create_udp_socket(void)
+/* Create the shared UDP socket for VITA-49 data. */
+static int create_udp_socket(int udp_port)
 {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
 
@@ -501,7 +501,7 @@ static int create_udp_socket(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(UDP_PORT);
+    addr.sin_port = htons((uint16_t)udp_port);
 
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
     {
@@ -521,7 +521,7 @@ static int create_udp_socket(void)
 #endif
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
 
-    printf("UDP socket bound to port %d\n", UDP_PORT);
+    printf("UDP socket bound to port %d\n", udp_port);
 
     /* Start the UDP receiver thread to handle incoming TX packets. */
     memset(&udp_receiver, 0, sizeof(udp_receiver));
@@ -540,6 +540,12 @@ int main(int argc, char *argv[])
     int opt = 1;
     int addrlen = sizeof(address);
     int tcp_port = PORT;
+    int udp_port = argc > 2 ? atoi(argv[2]) : UDP_PORT;
+
+    if (udp_port <= 0 || udp_port > 65535)
+    {
+        udp_port = UDP_PORT;
+    }
 
     /* Clients may connect and close immediately (a liveness probe does), and
      * the banner below is written the moment a connection is accepted. Without
@@ -637,7 +643,7 @@ int main(int argc, char *argv[])
 
     printf("Server is listening on port %d\n", tcp_port);
 
-    int udp_sock = create_udp_socket();
+    int udp_sock = create_udp_socket(udp_port);
 
     if (udp_sock < 0)
     {

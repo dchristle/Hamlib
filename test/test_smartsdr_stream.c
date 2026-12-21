@@ -76,6 +76,7 @@ TEST_LIST =
 
 struct simflex_proc
 {
+    char vita_port[16];
     pid_t pid;
     char logpath[128];   /* simflex stdout, so tests can assert on commands */
 };
@@ -170,10 +171,10 @@ static int wait_for_tcp_port(int port, int timeout_ms)
 }
 
 
-/* Ephemeral port for simflex so parallel make -j check avoids clashes on 4992. */
-static int pick_free_tcp_port(void)
+/* Other suites can own the default control and VITA ports concurrently. */
+static int pick_free_port(int type)
 {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    int sock = socket(AF_INET, type, 0);
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
 
@@ -211,13 +212,15 @@ static int start_simflex(struct simflex_proc *proc, int tcp_port)
 {
     const char *path = find_simflex();
     char portstr[16];
+    int udp_port = pick_free_port(SOCK_DGRAM);
 
-    if (path == NULL)
+    if (path == NULL || udp_port <= 0)
     {
         return -1;
     }
 
     snprintf(portstr, sizeof(portstr), "%d", tcp_port);
+    snprintf(proc->vita_port, sizeof(proc->vita_port), "%d", udp_port);
 
     snprintf(proc->logpath, sizeof(proc->logpath),
              "simflex-%d.log", tcp_port);
@@ -238,7 +241,7 @@ static int start_simflex(struct simflex_proc *proc, int tcp_port)
         }
 
         freopen("/dev/null", "w", stderr);
-        execl(path, "simflex", portstr, (char *)NULL);
+        execl(path, "simflex", portstr, proc->vita_port, (char *)NULL);
         _exit(127);
     }
 
@@ -294,7 +297,7 @@ static void iq_rx_body(int do_prep)
     float buf[4096];
     size_t nread = 0;
     int nonzero = 0;
-    int tcp_port = pick_free_tcp_port();
+    int tcp_port = pick_free_port(SOCK_STREAM);
     char rigpath[64];
 
     if (tcp_port < 0)
@@ -323,6 +326,7 @@ static void iq_rx_body(int do_prep)
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
     rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), rigpath);
+    rig_set_conf(rig, rig_token_lookup(rig, "vita_port"), sim.vita_port);
     ret = rig_open(rig);
 
     if (ret != RIG_OK)
@@ -442,7 +446,7 @@ static void audio_rx_body(void)
     int ret;
     float buf[4096];
     size_t nread = 0;
-    int tcp_port = pick_free_tcp_port();
+    int tcp_port = pick_free_port(SOCK_STREAM);
     char rigpath[64];
 
     if (tcp_port < 0)
@@ -471,6 +475,7 @@ static void audio_rx_body(void)
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
     rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), rigpath);
+    rig_set_conf(rig, rig_token_lookup(rig, "vita_port"), sim.vita_port);
     ret = rig_open(rig);
 
     if (ret != RIG_OK)
@@ -603,7 +608,7 @@ void test_parse_status_other_slice_does_not_leak(void)
 static RIG *open_rig_on_simflex(struct simflex_proc *sim)
 {
     RIG *rig;
-    int tcp_port = pick_free_tcp_port();
+    int tcp_port = pick_free_port(SOCK_STREAM);
     char rigpath[64];
 
     if (tcp_port < 0)
@@ -631,6 +636,7 @@ static RIG *open_rig_on_simflex(struct simflex_proc *sim)
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
     rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), rigpath);
+    rig_set_conf(rig, rig_token_lookup(rig, "vita_port"), sim->vita_port);
 
     if (rig_open(rig) != RIG_OK)
     {
@@ -821,7 +827,7 @@ void test_session_loss_fails_the_stream(void)
     size_t nread = 0;
     int ret;
     int attempt;
-    int tcp_port = pick_free_tcp_port();
+    int tcp_port = pick_free_port(SOCK_STREAM);
     char rigpath[64];
 
     if (tcp_port < 0)
@@ -849,6 +855,7 @@ void test_session_loss_fails_the_stream(void)
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
     rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), rigpath);
+    rig_set_conf(rig, rig_token_lookup(rig, "vita_port"), sim.vita_port);
 
     if (rig_open(rig) != RIG_OK)
     {
