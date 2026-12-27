@@ -2440,6 +2440,11 @@ the transmitter, that the last samples play before unkey, and that all
 four encodings work across packet sizes and streaming latency settings.
 In particular, mono and stereo Opus TX have only been tested in loopback.
 
+The `k4_tx_backlog_ms` budget applies to bytes still waiting for TCP to
+send. Bytes already sent do not consume that budget while waiting for
+acknowledgment. Opus counts pending packets by their audio duration.
+Audio TX requires kernel support for measuring this queue.
+
 TX drain waits for all earlier samples to leave the host pipeline. An
 overrun retires the affected samples and reports their index and count
 through write status and stream statistics. A lost connection or revoked
