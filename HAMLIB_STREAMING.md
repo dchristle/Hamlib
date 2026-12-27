@@ -1751,8 +1751,12 @@ enum rig_stream_time_accuracy {     /* coarse absolute-UTC quality hint */
 #define RIG_STREAM_TIME_FLAG_LOCKED            (1<<0)
 #define RIG_STREAM_TIME_FLAG_HOLDOVER          (1<<1)  /* lost lock, coasting */
 #define RIG_STREAM_TIME_FLAG_DISCONTINUITY     (1<<2)  /* gap/overrun precedes */
-#define RIG_STREAM_TIME_FLAG_SOB               (1<<3)  /* TX: start of burst */
-#define RIG_STREAM_TIME_FLAG_EOB               (1<<4)  /* TX: end of burst */
+#define RIG_STREAM_TIME_FLAG_SOB               (1<<3)  /* TX: start of burst,
+                                                     before the write's
+                                                     first sample */
+#define RIG_STREAM_TIME_FLAG_EOB               (1<<4)  /* TX: end of burst,
+                                                     after the write's last
+                                                     sample */
 #define RIG_STREAM_TIME_FLAG_TX_TIMED          (1<<0)  /* TX: seconds/picoseconds
                                                      hold a scheduled UTC
                                                      instant (shares the bit
@@ -1944,8 +1948,9 @@ declared via `caps_flags`:
   backend has such hardware; the framework supports it and the dummy
   backend simulates it.
 
-PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT at the
-target and EOB releases the burst claim. Otherwise the app drives PTT.
+PTT: if the TX caps entry sets `CAP_BURST_PTT`, SOB keys PTT before the
+first sample and EOB releases the burst claim after the last sample.
+Otherwise the app drives PTT.
 On rate-converted streams a start marker alone does not flush earlier
 audio. End the previous segment with EOB or a successful local drain
 before starting a distinct burst.
@@ -2032,7 +2037,7 @@ in `src/stream_convert.c` — channel map → float pivot → stateful
 libsamplerate resampler → destination format) on the producer side of the
 ring whenever the request is not native. The pipeline's resampler quality
 is selected by the rig-level conf token `stream_resample_quality` —
-`best`, `medium` (default) or `fast`, mapping to libsamplerate's
+`BEST`, `MEDIUM` (default) or `FAST`, mapping to libsamplerate's
 corresponding sinc converters — read when a pipeline is created, so set
 it before opening the stream (server-side for network clients, e.g.
 `rigctld --set-conf=stream_resample_quality=best`). Backends produce and consume their native format only
