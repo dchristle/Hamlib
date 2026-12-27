@@ -2241,6 +2241,51 @@ static void test_iq_center_ignores_previous_owners_pan_after_slice_loss(void)
 }
 
 
+static void test_tx_passive_drain_preserves_partial_frame(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    float samples[PKT_FLOATS];
+    const size_t pair = 2 * sizeof(float);
+    struct rig_stream_write_info end = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    size_t written;
+    int flush;
+
+    for (int i = 0; i < PKT_FLOATS; i++) { samples[i] = SMARTSDR_MOCK_TX_MARK; }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    tx = open_tx_on_mock(&m, &rig);
+    TEST_ASSERT(tx != NULL);
+
+    /* Hold the worker so its normal underrun timeout cannot pad the frame
+     * or consume a flush request before we inspect it. */
+    TEST_ASSERT(rig_stream_pause(rig, tx) == RIG_OK);
+    TEST_ASSERT(rig_stream_write(rig, tx, samples, pair, &written, 1000,
+                                 NULL) == RIG_OK && written == pair);
+    TEST_CHECK(stream_drain_passive(rig, tx, 0) == -RIG_ETIMEOUT);
+    pthread_mutex_lock(&tx->ringbuf.lock);
+    flush = tx->tx_flush_requested;
+    pthread_mutex_unlock(&tx->ringbuf.lock);
+    TEST_CHECK(!flush);
+
+    /* The final UDP payload supplies the rest of the frame and its EOB. */
+    TEST_ASSERT(rig_stream_write(rig, tx, samples + 2, sizeof(samples) - pair,
+                                 &written, 1000, &end) == RIG_OK
+                && written == sizeof(samples) - pair);
+    TEST_ASSERT(rig_stream_resume(rig, tx) == RIG_OK);
+    TEST_CHECK(stream_drain_passive(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+    for (int i = 0; i < 400 && smartsdr_mock_tx_marked(&m) < PKT_FLOATS; i++)
+    {
+        usleep(5 * 1000);
+    }
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == PKT_FLOATS);
+    close_tx_on_mock(rig, tx, &m);
+}
+
+
 static void test_tx_drain_delivers_partial_final_frame_before_immediate_close(void)
 {
     struct smartsdr_mock m;
@@ -2496,6 +2541,7 @@ static void test_tx_drain_waits_for_zero_length_eob_unkey(void)
     /* Checkpoint 1: prove xmit 0 has actually arrived at the mock and its
      * reply is held. Drain must remain pending (-RIG_ETIMEOUT). */
     TEST_ASSERT(smartsdr_mock_wait_held(&m, 2000));
+    TEST_CHECK(stream_drain_passive(rig, tx, 0) == -RIG_ETIMEOUT);
     TEST_CHECK(rig_stream_drain(rig, tx, 30) == -RIG_ETIMEOUT);
     TEST_MSG("drain returned early while xmit 0 reply was held");
 
@@ -2915,6 +2961,7 @@ TEST_LIST =
     { "iq_center_pre_open_reopen_created_pan_and_reconnect", test_iq_center_pre_open_reopen_created_pan_and_reconnect },
     { "iq_center_applies_even_when_slice_freq_unknown", test_iq_center_applies_even_when_slice_freq_unknown },
     { "iq_center_ignores_previous_owners_pan_after_slice_loss", test_iq_center_ignores_previous_owners_pan_after_slice_loss },
+    { "tx_passive_drain_preserves_partial_frame", test_tx_passive_drain_preserves_partial_frame },
     { "tx_drain_delivers_partial_final_frame_before_immediate_close", test_tx_drain_delivers_partial_final_frame_before_immediate_close },
     { "tx_drain_exact_frame_and_polling_partial_before_close", test_tx_drain_exact_frame_and_polling_partial_before_close },
     { "tx_drain_waits_for_zero_length_eob_unkey", test_tx_drain_waits_for_zero_length_eob_unkey },

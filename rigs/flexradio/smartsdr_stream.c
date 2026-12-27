@@ -401,6 +401,8 @@ static size_t smartsdr_tx_send_bytes(size_t send_pairs, int pair_bytes,
 
 
 static void *smartsdr_tx_thread(void *arg);
+static int smartsdr_passive_drain(RIG *rig, struct rig_stream *stream,
+                                  int timeout_ms);
 static int smartsdr_udp_open(RIG *rig);
 static void smartsdr_udp_close(RIG *rig);
 static void *smartsdr_dispatch_thread(void *arg);
@@ -1719,6 +1721,7 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 
         if (pthread_create(&ss->thread, NULL, smartsdr_tx_thread, ss) == 0)
         {
+            stream->tx_drain_passive = smartsdr_passive_drain;
             priv->tx_stream = ss;
         }
         else
@@ -1817,7 +1820,8 @@ int smartsdr_stream_open(RIG *rig, struct rig_stream *stream)
     return retval;
 }
 
-int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+static int smartsdr_drain(RIG *rig, struct rig_stream *stream, int timeout_ms,
+                          int finish)
 {
     struct smartsdr_priv_data *priv =
         (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -1828,14 +1832,19 @@ int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
     {
         int64_t deadline = timeout_ms >= 0 ? smartsdr_now_ms() + timeout_ms : 0;
 
-        pthread_mutex_lock(&stream->ringbuf.lock);
-        if (stream->ringbuf.count > 0 || ss->tx_dispatch_status == -RIG_ETIMEOUT
-                || stream->tx_target_count > 0 || ss->tx_target_pending)
+        /* A daemon drain can overtake UDP audio. Only a local finish may
+         * ask the worker to pad a partial packet before its normal timeout. */
+        if (finish)
         {
-            stream->tx_flush_requested = 1;
-            pthread_cond_broadcast(&stream->ringbuf.data_available);
+            pthread_mutex_lock(&stream->ringbuf.lock);
+            if (stream->ringbuf.count > 0 || ss->tx_dispatch_status == -RIG_ETIMEOUT
+                    || stream->tx_target_count > 0 || ss->tx_target_pending)
+            {
+                stream->tx_flush_requested = 1;
+                pthread_cond_broadcast(&stream->ringbuf.data_available);
+            }
+            pthread_mutex_unlock(&stream->ringbuf.lock);
         }
-        pthread_mutex_unlock(&stream->ringbuf.lock);
 
         for (;;)
         {
@@ -1883,6 +1892,17 @@ int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
     }
 
     return stream_drain_ring(stream, timeout_ms, NULL);
+}
+
+static int smartsdr_passive_drain(RIG *rig, struct rig_stream *stream,
+                                  int timeout_ms)
+{
+    return smartsdr_drain(rig, stream, timeout_ms, 0);
+}
+
+int smartsdr_stream_drain(RIG *rig, struct rig_stream *stream, int timeout_ms)
+{
+    return smartsdr_drain(rig, stream, timeout_ms, 1);
 }
 
 
@@ -1967,6 +1987,7 @@ int smartsdr_stream_close(RIG *rig, struct rig_stream *stream)
 
         pthread_mutex_lock(&stream->ringbuf.lock);
         stream->cancel = NULL;
+        stream->tx_drain_passive = NULL;
         pthread_mutex_unlock(&stream->ringbuf.lock);
     }
 
