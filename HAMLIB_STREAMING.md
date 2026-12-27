@@ -2405,12 +2405,88 @@ Two model-specific notes, both learned the hard way:
 
 ---
 
+### 12.4 Elecraft K4 network
+
+Model 2990 (`RIG_MODEL_K4NET`) connects to the radio's numeric IPv4
+address on port 9204. Set either `k4_password_file` or the write-only
+`net_password` before opening the rig.
+
+Set `k4_transport` to `tcp` (default) or `udp` for CAT.
+`k4_audio_transport=same` (default) uses that connection for audio.
+Select `tcp` or `udp` explicitly to choose the audio transport independently.
+
+| CAT transport | Audio transport | Connections | Verified frequency and split changes | CAT PTT on | Audio TX |
+|---|---|---:|---|---|---|
+| TCP | TCP | 1 | Yes | Yes | Yes |
+| TCP | UDP | 2 | Yes | Yes | No |
+| UDP | TCP | 2 | No | No | No |
+| UDP | UDP | 1 | No | No | No |
+
+All four configurations support CAT reads, PTT off and 12 kHz receive
+audio. On a shared TCP connection, applications can open an audio TX
+stream by default. The backend accepts TX samples after an explicit
+CAT PTT request is confirmed. Keying, audio delivery and unkeying use
+the same ordered connection. EM0 and EM1 provide raw audio. EM2 and EM3 require libopus.
+
+Network audio TX is experimental. Earlier EM1 hardware checks confirmed
+that a K4 entered and left logical TX during a finite stream. Independent
+RF capture is still needed to verify that the Ethernet audio modulates
+the transmitter, that the last samples play before unkey, and that all
+four encodings work across packet sizes and streaming latency settings.
+In particular, mono and stereo Opus TX have only been tested in loopback.
+
+TX drain waits for all earlier samples to leave the host pipeline. An
+overrun retires the affected samples and reports their index and count
+through write status and stream statistics. A lost connection or revoked
+PTT fails the stream. Check write status when every sample must be sent.
+
+A local drain or an EOB write ends a burst. EM2 and EM3 pad the final
+partial 20 ms Opus packet with silence. A zero-timeout drain starts that
+work and can be polled until completion. Through rigctld, put EOB on
+the final UDP write so a separate TCP drain cannot split an Opus packet.
+
+This receives audio over DTLS while keeping CAT on TCP with TLS-PSK.
+
+```sh
+rigstreamtest -m 2990 -r 192.0.2.4 -t audio_rx -s 12000 -c 1 -d 3 \
+    -C k4_password_file=/path/to/password,k4_transport=tcp,k4_audio_transport=udp
+```
+
+With different transports, Hamlib opens and authenticates both connections
+during `rig_open` and verifies that both report the same radio serial
+number. In the K4 server settings, **Max Clients** must leave two slots
+available. If either connection fails to open, Hamlib closes the pair and
+returns the error. The radio can send audio on both connections. Hamlib
+delivers only the stream from the selected audio connection. It verifies
+receiver routing over TCP in both mixed configurations. A conflicting
+routing report from either connection invalidates the receive stream.
+
+TCP CAT queries that need a radio reply are fenced with PING and PONG
+to distinguish the query from older reports. A missing PONG can end
+the session even while audio is arriving. On UDP, format negotiation
+retries during startup. If an ordinary CAT query times out after
+transmission, reopen the rig to establish a new session. Delayed replies
+carry no identifier that ties them to a query. UDP receive streams can
+discard delayed audio from before format negotiation until the negotiated
+format arrives.
+
+K4NET exposes normalized RF power on the radio's nominal 10 W or 110 W
+scale. The absolute forward-power meter reports watts. The network
+backend omits attenuation, the NB getter, and normalized ALC while
+their compatibility-mode reply semantics are unverified. Mute changes
+require ordered CAT and a receiver with independently readable AF gain.
+
+---
+
 ## 13. Building and tests
 
-libsamplerate is the subsystem's only optional dependency, used by
+libsamplerate is the core subsystem's only optional dependency, used by
 `rig_stream_resample()`. `configure` reports it as `With libsamplerate support`;
 building `--without-samplerate` omits it, after which resampling returns -1.
-Everything else in the subsystem is built unconditionally.
+Everything else in the core subsystem is built unconditionally. Individual
+network backends may have their own optional dependencies (for example,
+`RIG_MODEL_K4NET` uses OpenSSL for TLS-PSK/DTLS and optional `libopus` for
+wire EM2/EM3 Opus decoding/encoding).
 
 The unit and integration tests live in `test/` and use
 [acutest](https://github.com/mity/acutest), a single-header framework vendored
@@ -2440,9 +2516,11 @@ so the wire protocol is still subject to change.
 - I/Q gap zero-fill is deliberately avoided (mis-sized fills corrupt FFT
   phase) — I/Q gaps surface through `dropped_samples`, leaving
   the fill policy to the app.
-- Opus is defined as a stream format but has no codec implementation. The
-  device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are implemented in
-  both directions, but no backend selects one yet.
+- `RIG_STREAM_FORMAT_OPUS` is defined as an app-facing stream format but has
+  no generic codec-layer implementation yet (backends such as `RIG_MODEL_K4NET`
+  may still use `libopus` internally for radio-link Opus while presenting PCM
+  upward). The device-link codecs (G.711 μ-law/A-law and IMA ADPCM) are
+  implemented in both directions, but no backend selects one yet.
 - Local rigctl (non-daemon) returns `-RIG_ENAVAIL` for stream commands.
 - Tier-1 timed TX is ~ms accurate (host/transport-bound) — right for
   FT8/WSPR-class alignment, not precise pulse timing. Sample-accurate
