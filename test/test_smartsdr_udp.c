@@ -2648,11 +2648,14 @@ static void test_tx_drain_reports_sendto_failure_and_marks_failed(void)
     priv = (struct smartsdr_priv_data *)
            ((struct rig_state *)rig_data_pointer(rig, RIG_PTRX_STATE))->priv;
 
-    /* Set destination port to 0 under stream_session_mutex so sendto() fails
-     * synchronously (EADDRNOTAVAIL/EINVAL/WSAEADDRNOTAVAIL) without closing
-     * priv->udp_sock or racing smartsdr_dispatch_thread. */
+    /* Fail sendto without closing the dispatcher's socket. Winsock accepts
+     * port zero, while Darwin can ignore a mismatched address family. */
     pthread_mutex_lock(&priv->stream_session_mutex);
+#ifdef _WIN32
+    priv->radio_udp_addr.sin_family = AF_INET6;
+#else
     priv->radio_udp_addr.sin_port = 0;
+#endif
     pthread_mutex_unlock(&priv->stream_session_mutex);
 
     rc = rig_stream_write(rig, tx, samples, sizeof(samples), &written, 1000, NULL);
