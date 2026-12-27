@@ -94,18 +94,46 @@ static int smartsdr_stream_ptt(struct smartsdr_stream_state *ss, ptt_t ptt)
 #define SMARTSDR_DISCOVERY_PORT 4992
 
 
-/* Act on one burst target the transmit position has reached.
- *
- * A timed target gates play-out until its instant: the thread sleeps in short
- * steps so a close while it waits is still noticed. A target already past the
- * tolerance is not delayed -- it is transmitted at once and recorded as late,
- * because holding audio back to punish it would only make it later. SOB and
- * EOB key and unkey PTT for backends that advertise CAP_BURST_PTT.
- *
- * Returns 0 when the stream stopped during the wait. The target is then
- * abandoned: a burst cancelled before its start must not key the radio. */
 static int smartsdr_tx_stopped(struct smartsdr_stream_state *ss);
 
+static int smartsdr_tx_burst_ptt(struct smartsdr_stream_state *ss, ptt_t ptt)
+{
+    struct smartsdr_priv_data *priv = STATE(ss->rig)->priv;
+    int rc = smartsdr_stream_ptt(ss, ptt);
+    unsigned reason;
+
+    if (rc == RIG_OK)
+    {
+        ss->tx_ptt_keyed = ptt == RIG_PTT_ON;
+        return 1;
+    }
+
+    smartsdr_state_lock(priv);
+
+    if (priv->session_lost || priv->session_gen != ss->session_gen)
+    {
+        reason = priv->session_lost_reason;
+    }
+    else
+    {
+        reason = rc == -RIG_ETIMEOUT ? RIG_COMM_REASON_LINK_TIMEOUT
+                 : rc == -RIG_EIO ? RIG_COMM_REASON_SOCKET_ERROR
+                 : RIG_COMM_REASON_NONE;
+    }
+
+    smartsdr_state_unlock(priv);
+
+    rig_debug(RIG_DEBUG_ERR, "%s: burst PTT %s failed: %s\n", __func__,
+              ptt == RIG_PTT_ON ? "on" : "off", rigerror(rc));
+    /* A rejected start must not send audio. Retain any earlier successful
+     * key so close can retry an unsuccessful release on this session. */
+    stream_mark_failed(ss->stream, reason);
+    return 0;
+}
+
+
+/* Return zero on cancellation or failed PTT so the worker abandons this
+ * target before submitting any of the audio that follows it. */
 static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
                                     struct rig_stream *stream,
                                     const struct rig_stream_tx_target *tgt)
@@ -183,50 +211,15 @@ static int smartsdr_tx_apply_target(struct smartsdr_stream_state *ss,
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_SOB))
     {
-        if (smartsdr_tx_stopped(ss))
+        if (smartsdr_tx_stopped(ss) || !smartsdr_tx_burst_ptt(ss, RIG_PTT_ON))
         {
             return 0;
-        }
-
-        if (smartsdr_stream_ptt(ss, RIG_PTT_ON) == RIG_OK)
-        {
-            ss->tx_ptt_keyed = 1;
         }
     }
 
     if (ss->burst_ptt && (tgt->flags & RIG_STREAM_TIME_FLAG_EOB))
     {
-        int ptt_rc = smartsdr_stream_ptt(ss, RIG_PTT_OFF);
-
-        if (ptt_rc != RIG_OK)
-        {
-            unsigned reason;
-
-            smartsdr_state_lock(priv);
-            if (priv->session_lost || priv->session_gen != ss->session_gen)
-            {
-                reason = priv->session_lost_reason;
-            }
-            else
-            {
-                reason = ptt_rc == -RIG_ETIMEOUT
-                         ? RIG_COMM_REASON_LINK_TIMEOUT
-                         : ptt_rc == -RIG_EIO
-                           ? RIG_COMM_REASON_SOCKET_ERROR
-                           : RIG_COMM_REASON_NONE;
-            }
-            smartsdr_state_unlock(priv);
-
-            rig_debug(RIG_DEBUG_ERR, "%s: EOB PTT release failed: %s\n",
-                      __func__, rigerror(ptt_rc));
-            /* Keep ss->tx_ptt_keyed intact so close can retry unkeying while
-             * this session is still current, and fail the stream so drain
-             * never reports success after a rejected unkey. */
-            stream_mark_failed(stream, reason);
-            return 0;
-        }
-
-        ss->tx_ptt_keyed = 0;
+        return smartsdr_tx_burst_ptt(ss, RIG_PTT_OFF);
     }
 
     return 1;

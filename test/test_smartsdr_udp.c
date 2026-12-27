@@ -2511,6 +2511,53 @@ static void test_tx_drain_waits_for_zero_length_eob_unkey(void)
 }
 
 
+static void test_tx_burst_stops_on_key_refusal(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    struct rig_stream_write_info info = {0};
+    float samples[PKT_FLOATS];
+    size_t written;
+
+    for (int i = 0; i < PKT_FLOATS; i++)
+    {
+        samples[i] = SMARTSDR_MOCK_TX_MARK;
+    }
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    tx = open_tx_on_mock(&m, &rig);
+    TEST_ASSERT(tx != NULL);
+
+    info.flags = RIG_STREAM_TIME_FLAG_SOB | RIG_STREAM_TIME_FLAG_EOB;
+    smartsdr_mock_fail(&m, "xmit 1", "50000001");
+    TEST_ASSERT(rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+                                 1000, &info) == RIG_OK);
+    TEST_CHECK(written == sizeof(samples));
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == -RIG_EIO);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_EIO);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == 0);
+
+    tx = open_stream(rig, RIG_STREAM_TYPE_AUDIO_TX, AUDIO_RATE, 2,
+                     RIG_STREAM_FORMAT_PCM_F32);
+    TEST_ASSERT(tx != NULL);
+    TEST_ASSERT(rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+                                 1000, &info) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, 2000) == RIG_OK);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 1") == 2);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+    TEST_CHECK(smartsdr_mock_tx_marked(&m) == PKT_FLOATS);
+    close_tx_on_mock(rig, NULL, &m);
+}
+
+
 static void test_tx_drain_fails_on_eob_unkey_refusal_and_close_retries(void)
 {
     struct smartsdr_mock m;
@@ -2868,6 +2915,7 @@ TEST_LIST =
     { "tx_drain_delivers_partial_final_frame_before_immediate_close", test_tx_drain_delivers_partial_final_frame_before_immediate_close },
     { "tx_drain_exact_frame_and_polling_partial_before_close", test_tx_drain_exact_frame_and_polling_partial_before_close },
     { "tx_drain_waits_for_zero_length_eob_unkey", test_tx_drain_waits_for_zero_length_eob_unkey },
+    { "tx_burst_stops_on_key_refusal", test_tx_burst_stops_on_key_refusal },
     { "tx_drain_fails_on_eob_unkey_refusal_and_close_retries", test_tx_drain_fails_on_eob_unkey_refusal_and_close_retries },
     { "tx_drain_reports_sendto_failure_and_marks_failed", test_tx_drain_reports_sendto_failure_and_marks_failed },
     { "tx_cancel_stops_worker_without_silence_flood", test_tx_cancel_stops_worker_without_silence_flood },
