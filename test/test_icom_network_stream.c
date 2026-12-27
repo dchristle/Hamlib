@@ -3368,6 +3368,53 @@ static void test_tx_lead_fragment_deadline(void)
     TEST_CHECK(fragment.frames == 0);
 }
 
+static void test_tx_lead_segment_boundaries(void)
+{
+    struct mock_server mock;
+    mock_start(&mock);
+    RIG *rig = open_against_mock(&mock, "net_tx_lead_ms=100");
+    TEST_ASSERT(rig != NULL);
+    rig_stream_t *tx = NULL;
+    TEST_ASSERT(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
+                            RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+    const struct rig_stream_write_info end = { .flags = RIG_STREAM_TIME_FLAG_EOB };
+    int16_t pcm[480] = {0};
+
+    /* End the first segment locally, the second by EOB. A passive drain
+     * alone leaves the third open, so its late continuation must fail. */
+    for (int i = 0; i < 4; ++i)
+    {
+        size_t written = 0;
+        pcm[0] = (int16_t)(i + 1);
+        TEST_ASSERT(rig_stream_write(rig, tx, pcm, sizeof(pcm), &written, 1000,
+                                     i == 1 ? &end : NULL) == RIG_OK);
+        TEST_ASSERT(written == sizeof(pcm));
+        if (i == 3)
+        {
+            TEST_CHECK(rig_stream_drain(rig, tx, 2000) == -RIG_EIO);
+            break;
+        }
+
+        int rc = i == 0 ? rig_stream_drain(rig, tx, 2000)
+                 : stream_drain_passive(rig, tx, 2000);
+        TEST_ASSERT(rc == RIG_OK);
+        TEST_ASSERT(wait_for_tx_packets_and_bytes(&mock, i + 1,
+                    (i + 1) * (int)sizeof(pcm)));
+        TEST_ASSERT(mock.tx_audio_length[i] == sizeof(pcm));
+        TEST_CHECK(memcmp(mock.tx_audio[i], pcm, sizeof(pcm)) == 0);
+
+        /* The 10 ms of audio has already reached the mock. Advance past
+         * its playout window even if the worker was slow to start. */
+        int64_t after = icom_network_now_ms() + 20;
+        while (icom_network_now_ms() < after) { hl_usleep(1000); }
+    }
+
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    mock_stop(&mock);
+}
+
 static void test_tx_lead_partial_tail(void)
 {
     struct mock_server mock;
@@ -3400,6 +3447,7 @@ TEST_LIST =
     { "drain_converted_tx_frame", test_drain_converted_tx_frame },
 #endif
     { "tx_lead_partial_tail", test_tx_lead_partial_tail },
+    { "tx_lead_segment_boundaries", test_tx_lead_segment_boundaries },
     { "rig_open_close",            test_stream_rig_open_close },
     { "async_conf_is_harmless",    test_stream_async_conf_is_harmless },
     { "async_conf_survives_failed_open", test_stream_async_conf_survives_failed_open },

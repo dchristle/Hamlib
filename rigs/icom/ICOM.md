@@ -350,9 +350,15 @@ fragment, to the local UDP socket. A successful drain establishes host-side
 submission. The radio does not acknowledge playout. The ring retains its
 normal overwrite policy.
 
-A partial frame can wait for up to 100 ms for more input. If the wait expires,
-the worker pads the frame with silence and records an underrun. A zero-time
-drain checks progress without forcing the worker to pad.
+With sender lead disabled, a partial frame can wait for up to 100 ms for more
+input. If the wait expires, the worker pads the frame with silence and records
+an underrun. A zero-time drain checks progress without forcing the worker to pad.
+
+With `net_tx_lead_ms` enabled, the worker sends a short tail without padding.
+A successful local drain or an ordered end-of-burst marker allows a new segment
+to start after an idle gap. Adjacent segments share the outstanding lead.
+A passive `rigctld` drain leaves the segment open, so a delayed continuation
+still has to meet the original delivery deadline.
 
 If the local UDP socket is temporarily full, the worker retries the same
 audio datagram for up to 10 ms. Drain waits for those attempts subject to

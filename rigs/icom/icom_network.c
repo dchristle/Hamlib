@@ -276,6 +276,8 @@ struct icom_network_stream_state
     pthread_t thread;
     HAMLIB_ATOMIC int running;  /* thread stop flag; read by the stream thread */
     struct stream_tx_lead tx_lead;  /* TX worker, including synchronous retries */
+    uint64_t tx_drained_segments;
+    int tx_new_segment;
     int64_t tx_deadline_ms;
     int64_t tx_attempt_ms;
     int tx_dispatch_status;   /* ring lock: OK idle, ETIMEOUT pending, EIO failed */
@@ -612,6 +614,46 @@ static int icom_network_tx_stopped(struct icom_network_stream_state *st)
     return stopped;
 }
 
+/* The worker owns the pacing clock. Only a successful local drain advances
+ * drained_segments. A daemon may instead deliver EOB between queued writes. */
+static size_t icom_network_tx_segment_locked(struct icom_network_stream_state *st,
+        size_t got, size_t remaining)
+{
+    struct rig_stream *stream = st->stream;
+    uint64_t position = stream_first_readable_index_locked(stream);
+    const struct rig_stream_tx_target *next;
+
+    if (st->tx_drained_segments != stream->drained_segments)
+    {
+        st->tx_drained_segments = stream->drained_segments;
+        st->tx_new_segment = 1;
+    }
+
+    while ((next = stream_peek_tx_target_locked(stream)) != NULL)
+    {
+        if (next->sample_index > position)
+        {
+            uint64_t frames = next->sample_index - position;
+            if (frames < remaining / st->native_frame_bytes)
+            {
+                remaining = (size_t)frames * st->native_frame_bytes;
+            }
+            break;
+        }
+
+        if (next->flags & RIG_STREAM_TIME_FLAG_EOB)
+        {
+            if (got) { return 0; }
+            st->tx_new_segment = 1;
+        }
+
+        struct rig_stream_tx_target consumed;
+        stream_pop_tx_target_locked(stream, position, &consumed);
+    }
+
+    return remaining;
+}
+
 /* Fill one wire frame from the ring, padding a genuine underrun with silence.
  * Returns the bytes gathered, which is 0 when the producer had nothing at all. */
 static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
@@ -636,8 +678,13 @@ static size_t icom_network_tx_fill_frame(struct icom_network_stream_state *st,
             break;
         }
 
-        got += stream_ringbuf_consume_locked(rb, st->pcm_buffer + got,
-                                             frame_bytes - got);
+        size_t take = frame_bytes - got;
+        if (st->tx_lead.lead_ms)
+        {
+            take = icom_network_tx_segment_locked(st, got, take);
+            if (!take) { break; }
+        }
+        got += stream_ringbuf_consume_locked(rb, st->pcm_buffer + got, take);
 
         if (st->tx_dispatch_status == RIG_OK)
         {
@@ -723,13 +770,25 @@ static int icom_network_tx_lead_ready(struct icom_network_stream_state *st,
                                       size_t length, size_t offset)
 {
     struct stream_tx_lead *lead = &st->tx_lead;
-    uint64_t first = lead->frames + offset / st->native_frame_bytes;
-    uint64_t end = lead->frames + length / st->native_frame_bytes;
 
     while (!icom_network_tx_stopped(st) && !icom_network_stream_ended(st))
     {
-        int64_t wait = stream_tx_lead_wait_range(lead, icom_network_now_ms(),
-                       st->wire_rate, first, end);
+        int64_t now = icom_network_now_ms();
+
+        /* Adjacent segments share the outstanding lead. Check after filling
+         * the frame, since the previous clock can expire during that wait. */
+        if (st->tx_new_segment)
+        {
+            st->tx_new_segment = 0;
+            if (now >= stream_tx_lead_deadline(lead, st->wire_rate, lead->frames))
+            {
+                *lead = (struct stream_tx_lead){ .lead_ms = lead->lead_ms };
+            }
+        }
+
+        uint64_t first = lead->frames + offset / st->native_frame_bytes;
+        uint64_t end = lead->frames + length / st->native_frame_bytes;
+        int64_t wait = stream_tx_lead_wait_range(lead, now, st->wire_rate, first, end);
 
         if (wait < 0)
         {
