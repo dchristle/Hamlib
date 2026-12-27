@@ -44,6 +44,8 @@
 #include "hamlib/riglist.h"
 #include "rig_internal.h"
 #include "stream.h"
+#include "stream_convert.h"
+#include "stream_tx_lead.h"
 #include "network_proto.h"
 #include "icom.h"
 #include "icom_defs.h"
@@ -286,20 +288,18 @@ static void wait_for_tx_frame(struct mock_server *mock)
     }
 }
 
-static void test_drain_waits_for_partial_tx_frame(void)
+static void check_drain_waits_for_partial_tx_frame(const void *samples,
+        size_t bytes, int rate, rig_stream_format_t format,
+        const uint8_t expected[1920])
 {
     struct mock_server mock;
     struct tx_frame_gate gate = { PTHREAD_MUTEX_INITIALIZER, 0 };
     enum rig_debug_level_e saved_level;
     rig_stream_t *tx = NULL;
     RIG *rig;
-    int16_t samples[701] = { 0x5151 };
-    uint8_t expected[1920] = { 0 };  /* 20 ms at 48 kHz, 16-bit mono */
     size_t written = 0;
     size_t first = sizeof(mock.tx_audio[0]);
 
-    samples[700] = 0x2727;  /* nonzero tail in the second datagram */
-    memcpy(expected, samples, sizeof(samples));
     rig_get_debug(&saved_level);
     rig_set_debug(RIG_DEBUG_WARN);
     rig_set_debug_callback(gate_partial_frame, &gate);
@@ -310,14 +310,20 @@ static void test_drain_waits_for_partial_tx_frame(void)
     if (!rig) { goto done; }
 
     TEST_CHECK(stream_open(rig, RIG_STREAM_TYPE_AUDIO_TX,
-                           RIG_STREAM_FORMAT_PCM_S16, 48000, 1, &tx) == RIG_OK);
+                           format, rate, 1, &tx) == RIG_OK);
 
     if (!tx) { goto done; }
 
     pthread_mutex_lock(&gate.release);
-    TEST_CHECK(rig_stream_write(rig, tx, samples, sizeof(samples), &written,
+    TEST_CHECK(rig_stream_write(rig, tx, samples, bytes, &written,
                                 0, NULL) == RIG_OK);
-    TEST_CHECK(written == sizeof(samples));
+    TEST_CHECK(written == bytes);
+
+    if (rate != 48000)
+    {
+        /* Finishing conversion supplies the short frame to the worker. */
+        TEST_CHECK(rig_stream_drain(rig, tx, 0) == -RIG_ETIMEOUT);
+    }
 
     if (wait_for_partial_frame(&gate))
     {
@@ -332,14 +338,14 @@ static void test_drain_waits_for_partial_tx_frame(void)
     wait_for_tx_frame(&mock);
 
     TEST_CHECK(mock.tx_audio_length[0] == first);
-    TEST_CHECK(mock.tx_audio_length[1] == sizeof(expected) - first);
+    TEST_CHECK(mock.tx_audio_length[1] == 1920 - first);
 
     if (mock.tx_audio_length[0] == first
-            && mock.tx_audio_length[1] == sizeof(expected) - first)
+            && mock.tx_audio_length[1] == 1920 - first)
     {
         TEST_CHECK(memcmp(mock.tx_audio[0], expected, first) == 0);
         TEST_CHECK(memcmp(mock.tx_audio[1], expected + first,
-                          sizeof(expected) - first) == 0);
+                          1920 - first) == 0);
     }
 
 done:
@@ -355,6 +361,40 @@ done:
     rig_set_debug(saved_level);
     pthread_mutex_destroy(&gate.release);
 }
+
+static void test_drain_waits_for_partial_tx_frame(void)
+{
+    int16_t samples[701] = { 0x5151 };
+    uint8_t expected[1920] = { 0 };  /* one 20 ms native frame */
+
+    samples[700] = 0x2727;  /* nonzero tail in the second datagram */
+    memcpy(expected, samples, sizeof(samples));
+    check_drain_waits_for_partial_tx_frame(samples, sizeof(samples), 48000,
+                                           RIG_STREAM_FORMAT_PCM_S16, expected);
+}
+
+#ifdef HAVE_SAMPLERATE
+static void test_drain_converted_tx_frame(void)
+{
+    float input[32], resampled[128];
+    int16_t expected[960] = { 0 };
+    size_t count = 128;
+
+    for (size_t i = 0; i < 32; i++)
+    {
+        input[i] = i & 1 ? 0.125f : 0.375f;
+    }
+
+    TEST_ASSERT(rig_stream_resample(input, 12000, resampled, 48000, 32,
+                                    &count, 1, RIG_RESAMPLE_MEDIUM) == 0);
+    TEST_ASSERT(count == 128);
+    TEST_ASSERT(rig_stream_convert(resampled, RIG_STREAM_FORMAT_PCM_F32, expected,
+                                   RIG_STREAM_FORMAT_PCM_S16, count, 1) == 0);
+    check_drain_waits_for_partial_tx_frame(input, sizeof(input), 12000,
+                                           RIG_STREAM_FORMAT_PCM_F32,
+                                           (const uint8_t *)expected);
+}
+#endif
 
 static void assert_replay_answers_idle(struct mock_server *mock,
                                        uint16_t sequence);
@@ -3316,6 +3356,18 @@ static void test_tx_drain_succeeds_despite_audio_socket_receive_error(void)
     mock_stop(&mock);
 }
 
+static void test_tx_lead_fragment_deadline(void)
+{
+    /* A 1364-byte first datagram leaves sample 682 as the first sample
+     * still needed by the radio, even though the frame ends at 20 ms. */
+    struct stream_tx_lead fragment = { .lead_ms = 100 };
+    TEST_CHECK(stream_tx_lead_wait(&fragment, 2000, 48000, 960) == 0);
+    stream_tx_lead_admitted(&fragment, 2000);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2013, 48000, 682, 960) == 0);
+    TEST_CHECK(stream_tx_lead_wait_range(&fragment, 2014, 48000, 682, 960) == -1);
+    TEST_CHECK(fragment.frames == 0);
+}
+
 static void test_tx_lead_partial_tail(void)
 {
     struct mock_server mock;
@@ -3343,6 +3395,10 @@ static void test_tx_lead_partial_tail(void)
 
 TEST_LIST =
 {
+    { "tx_lead_fragment_deadline", test_tx_lead_fragment_deadline },
+#ifdef HAVE_SAMPLERATE
+    { "drain_converted_tx_frame", test_drain_converted_tx_frame },
+#endif
     { "tx_lead_partial_tail", test_tx_lead_partial_tail },
     { "rig_open_close",            test_stream_rig_open_close },
     { "async_conf_is_harmless",    test_stream_async_conf_is_harmless },
