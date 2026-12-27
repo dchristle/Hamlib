@@ -689,6 +689,45 @@ static void close_tx_on_mock(RIG *rig, rig_stream_t *st,
 }
 
 
+static void test_tx_open_rolls_back_refused_dax_source(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx = NULL;
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = AUDIO_RATE;
+    cfg->channels = 2;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "stream create", "0x84000002");
+    rig = init_on_mock_model(&m, RIG_MODEL_SMARTSDR);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "tx_audio_source"),
+                             "DAX") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    smartsdr_mock_forget(&m);
+
+    smartsdr_mock_fail(&m, "transmit set dax=1", "50000001");
+    TEST_CHECK(rig_stream_open(rig, cfg, &tx) == -RIG_ERJCTED);
+    TEST_CHECK(tx == NULL);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "transmit set dax=1",
+                                        "stream remove 0x84000002"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_ASSERT(rig_stream_open(rig, cfg, &tx) == RIG_OK);
+    rig_stream_config_free(cfg);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_count(&m, "stream remove 0x84000002") == 2);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    close_tx_on_mock(rig, NULL, &m);
+}
+
+
 /* A burst written as one write carrying SOB and EOB keys before its first
  * sample and unkeys after its last. The end used to be bound to the first
  * sample of the write and acted on before the frame holding it was sent, so
@@ -2801,6 +2840,7 @@ TEST_LIST =
     { "losing_exactly_sixteen_cannot_be_seen", test_losing_exactly_sixteen_cannot_be_seen },
     { "two_streams_both_receive",           test_two_streams_both_receive },
     { "transmit_loses_nothing_at_real_time", test_transmit_loses_nothing_at_real_time },
+    { "tx_open_rolls_back_refused_dax_source", test_tx_open_rolls_back_refused_dax_source },
     { "burst_unkeys_after_its_last_sample",  test_burst_unkeys_after_its_last_sample },
     { "cancelled_timed_burst_never_keys",    test_cancelled_timed_burst_never_keys },
     { "timed_burst_keys_at_its_start",       test_timed_burst_keys_at_its_start },

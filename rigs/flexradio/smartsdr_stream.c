@@ -1559,8 +1559,15 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
          * transmit source. Without this the samples are carried and
          * discarded, which looks like a working transmit -- bytes sent,
          * no underruns -- while the radio puts out nothing. */
-        smartsdr_command_or_warn(rig, "transmit set dax=1");
-        priv->tx_dax_enabled = 1;
+        retval = smartsdr_transaction(rig, "transmit set dax=1");
+
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
+
+        /* A configured DAX source belongs to the session, not this stream. */
+        priv->tx_dax_enabled = strcmp(priv->tx_audio_source, "DAX") != 0;
     }
 
     return RIG_OK;
@@ -2350,7 +2357,6 @@ void smartsdr_apply_tx_audio_source(RIG *rig)
 
     snprintf(cmd, sizeof(cmd), "transmit set dax=%d", want_dax ? 1 : 0);
     smartsdr_command_or_warn(rig, cmd);
-    priv->tx_dax_enabled = (uint8_t)want_dax;
 }
 
 
