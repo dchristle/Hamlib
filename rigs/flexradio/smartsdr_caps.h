@@ -179,6 +179,7 @@
     .set_split_freq = smartsdr_set_split_freq,
     .get_split_freq = smartsdr_get_split_freq,
     .set_split_mode = smartsdr_set_split_mode,
+    .set_split_freq_mode = smartsdr_set_split_freq_mode,
     .get_split_mode = smartsdr_get_split_mode,
     .send_morse =  smartsdr_send_morse,
     .stop_morse = smartsdr_stop_morse,
