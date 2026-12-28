@@ -64,7 +64,7 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (!smartsdr_freq_in_range(rig, freq))
+    if (!smartsdr_valid_tune_freq(freq))
     {
         RETURNFUNC(-RIG_EINVAL);
     }

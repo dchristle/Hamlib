@@ -25,6 +25,8 @@
 /* drives, which one holds the transmitter, and how to make one appear when  */
 /* Hamlib asks for something the radio has no slice for.                     */
 
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1043,13 +1045,11 @@ int smartsdr_get_split_freq(RIG *rig, vfo_t vfo, freq_t *tx_freq)
 }
 
 
-/* A frequency the rig can receive. The radio refuses one it cannot tune, but
- * not before acting on it: "slice tune 0 0.000000" is refused as malformed
- * and still moves the slice. */
-int smartsdr_freq_in_range(RIG *rig, freq_t freq)
+/* A refused zero tune can still move the slice. Only the radio knows its
+ * transverter bands. The slice property cache stores whole MHz in an int. */
+int smartsdr_valid_tune_freq(freq_t freq)
 {
-    return rig_get_range(rig->caps->rx_range_list1, freq, RIG_MODE_ALL)
-           != NULL;
+    return isfinite(freq) && freq >= kHz(30) && freq <= MHz(INT_MAX);
 }
 
 
@@ -1062,7 +1062,7 @@ int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
 
     ENTERFUNC;
 
-    if (!smartsdr_freq_in_range(rig, tx_freq))
+    if (!smartsdr_valid_tune_freq(tx_freq))
     {
         RETURNFUNC(-RIG_EINVAL);
     }

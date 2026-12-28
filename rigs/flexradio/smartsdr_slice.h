@@ -42,8 +42,7 @@ extern int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv);
 extern int smartsdr_effective_tx_slice(const struct smartsdr_priv_data *priv);
 extern int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv);
 
-/* Whether freq lies in the rig's receive range. */
-extern int smartsdr_freq_in_range(RIG *rig, freq_t freq);
+extern int smartsdr_valid_tune_freq(freq_t freq);
 
 /* Classic operating values, derived from the tracked properties. */
 extern freq_t smartsdr_slice_freq(const struct smartsdr_priv_data *priv);

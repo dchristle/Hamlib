@@ -187,9 +187,8 @@ void test_level_rf_uses_the_reported_range(void)
 }
 
 
-/* A frequency outside the receive range never reaches the radio, which acts
- * on "slice tune 0 0.000000" even while refusing it. */
-void test_freq_out_of_range_is_not_sent(void)
+/* A radio can move the slice even while refusing "slice tune 0 0.000000". */
+void test_invalid_frequency_is_not_sent(void)
 {
     struct smartsdr_mock m;
     RIG *rig;
@@ -200,7 +199,11 @@ void test_freq_out_of_range_is_not_sent(void)
     smartsdr_mock_forget(&m);
 
     TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 0) == -RIG_EINVAL);
-    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 200e6) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, -1) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 29999) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, NAN) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, INFINITY) == -RIG_EINVAL);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 3e15) == -RIG_EINVAL);
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune"));
 
     close_on_mock(rig, &m);
@@ -855,7 +858,7 @@ TEST_LIST =
     { "level_rf_snaps_to_radio_steps",          test_level_rf_snaps_to_radio_steps },
     { "level_rf_uses_the_reported_range",       test_level_rf_uses_the_reported_range },
     { "refused_level_is_a_soft_error",          test_refused_level_is_a_soft_error },
-    { "freq_out_of_range_is_not_sent",          test_freq_out_of_range_is_not_sent },
+    { "invalid_frequency_is_not_sent",          test_invalid_frequency_is_not_sent },
     { "level_rfpower_goes_to_transmit",         test_level_rfpower_goes_to_transmit },
     { "level_micgain_writes_miclevel",          test_level_micgain_writes_miclevel },
     { "level_micgain_does_not_write_mic_level", test_level_micgain_does_not_write_mic_level },

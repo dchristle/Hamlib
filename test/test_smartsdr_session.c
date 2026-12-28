@@ -87,6 +87,47 @@ static RIG *rig_on_mock(struct smartsdr_mock *m, rig_model_t model)
 }
 
 
+static void test_transverter_tuning(void)
+{
+    static const struct
+    {
+        freq_t hz;
+        const char *command;
+    } tunes[] =
+    {
+        { 30000.0,         "slice tune 0 0.030000 " },
+        { 100000000.0,     "slice tune 0 100.000000 " },
+        { 100000001.0,     "slice tune 0 100.000001 " },
+        { 144174000.0,     "slice tune 0 144.174000 " },
+        { 200000000.0,     "slice tune 0 200.000000 " },
+        { 432174000.0,     "slice tune 0 432.174000 " },
+        { 10368100000.0,   "slice tune 0 10368.100000 " },
+        { 241000000000.0,  "slice tune 0 241000.000000 " },
+        { 301000000000.0,  "slice tune 0 301000.000000 " },
+    };
+    struct smartsdr_mock m;
+    RIG *rig;
+    size_t i;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_A);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    for (i = 0; i < sizeof(tunes) / sizeof(tunes[0]); ++i)
+    {
+        freq_t freq = 0;
+        TEST_CASE(tunes[i].command);
+        TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, tunes[i].hz) == RIG_OK);
+        TEST_CHECK(smartsdr_mock_saw(&m, tunes[i].command));
+        TEST_CHECK(rig_get_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+        TEST_CHECK(freq == tunes[i].hz);
+    }
+    rig_close(rig);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
 static void test_open_reports_client_limit(void)
 {
     struct smartsdr_mock m;
@@ -2428,6 +2469,7 @@ static void test_slice_pan_survives_client_handle_reassignment(void)
 
 TEST_LIST =
 {
+    { "transverter_tuning", test_transverter_tuning },
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
     { "slice_create_empty_body_is_not_slice_zero", test_slice_create_empty_body_is_not_slice_zero },
     { "slice_missing_fail_does_not_create",   test_slice_missing_fail_does_not_create },

@@ -1833,6 +1833,12 @@ static void test_iq_receive_iq_model_startup_probe_and_first_real_tune_centers_p
 
     /* Band change recenters normally. */
     smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 432174000.0) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 432.174000 autopan=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000001 center=432.174000"));
+    TEST_CHECK(stream_center_freq(iq) == 432174000.0);
+
+    smartsdr_mock_forget(&m);
     TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7074000.0) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw(&m, "display pan set 0x40000001 center=7.074000"));
     TEST_CHECK(stream_center_freq(iq) == 7074000.0);
