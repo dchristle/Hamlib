@@ -87,6 +87,35 @@ static RIG *rig_on_mock(struct smartsdr_mock *m, rig_model_t model)
 }
 
 
+static void test_transverter_receive_ranges(void)
+{
+    static const rig_model_t models[] =
+    {
+        RIG_MODEL_SMARTSDR_A, RIG_MODEL_SMARTSDR, RIG_MODEL_SMARTSDR_IQ
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(models) / sizeof(models[0]); ++i)
+    {
+        struct smartsdr_mock m;
+        RIG *rig;
+
+        smartsdr_mock_start(&m);
+        TEST_ASSERT(m.started);
+        rig = rig_on_mock(&m, models[i]);
+        TEST_ASSERT(rig_open(rig) == RIG_OK);
+        TEST_CASE(rig->caps->model_name);
+        TEST_CHECK(rig_get_range(rig->caps->rx_range_list1, GHz(241), RIG_MODE_ALL));
+        TEST_CHECK(rig_get_range(rig->caps->rx_range_list2, GHz(241), RIG_MODE_ALL));
+        TEST_CHECK(rig_get_range(state_of(rig)->rx_range_list, 10368100000.0, RIG_MODE_ALL));
+        TEST_CHECK(!rig_get_range(state_of(rig)->tx_range_list, 10368100000.0, RIG_MODE_ALL));
+        rig_close(rig);
+        rig_cleanup(rig);
+        smartsdr_mock_stop(&m);
+    }
+}
+
+
 static void test_transverter_tuning(void)
 {
     static const struct
@@ -2470,6 +2499,7 @@ static void test_slice_pan_survives_client_handle_reassignment(void)
 TEST_LIST =
 {
     { "transverter_tuning", test_transverter_tuning },
+    { "transverter_receive_ranges", test_transverter_receive_ranges },
     { "malformed_status_lines_leave_state_alone", test_malformed_status_lines_leave_state_alone },
     { "slice_create_empty_body_is_not_slice_zero", test_slice_create_empty_body_is_not_slice_zero },
     { "slice_missing_fail_does_not_create",   test_slice_missing_fail_does_not_create },

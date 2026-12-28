@@ -100,7 +100,7 @@
     .agc_levels =  { RIG_AGC_OFF, RIG_AGC_FAST, RIG_AGC_MEDIUM, RIG_AGC_SLOW },
 
     .rx_range_list1 =  { {
-            .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
+            .startf = kHz(30), .endf = GHz(300), .modes = SMARTSDR_MODES,
             .low_power = -1, .high_power = -1, SMARTSDR_VFO,
             .ant = SMARTSDR_RX_ANTS
         },
@@ -114,7 +114,7 @@
     },
 
     .rx_range_list2 =  { {
-            .startf = kHz(30), .endf = MHz(100), .modes = SMARTSDR_MODES,
+            .startf = kHz(30), .endf = GHz(300), .modes = SMARTSDR_MODES,
             .low_power = -1, .high_power = -1, SMARTSDR_VFO,
             .ant = SMARTSDR_RX_ANTS
         },

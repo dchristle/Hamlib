@@ -56,6 +56,12 @@ A slice the backend created starts at 14.100 MHz USB on ANT1 and is expected
 to be tuned immediately; a frequency has to be supplied at creation, and
 nothing is known about your setup at that point.
 
+For transverters configured in SmartSDR, tune the slice to the RF frequency.
+The advertised 30 kHz–300 GHz receive range includes possible transverter
+bands so applications can restore a saved RF dial. The radio determines
+which frequencies its hardware and configured transverters can actually
+receive. Transmit ranges are independent.
+
 ## 2. Connecting
 
 SmartSDR speaks a line-based text protocol over **TCP port 4992**:
