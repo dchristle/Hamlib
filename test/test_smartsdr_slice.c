@@ -268,6 +268,7 @@ void test_split_freq_tunes_the_transmit_slice(void)
 {
     struct smartsdr_mock m;
     RIG *rig;
+    freq_t freq = 0;
 
     smartsdr_mock_start(&m);
     TEST_ASSERT(m.started);
@@ -281,10 +282,14 @@ void test_split_freq_tunes_the_transmit_slice(void)
 
     TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 14.200000"));
     TEST_MSG("the transmit slice is the one that moves");
+    smartsdr_mock_fail(&m, "slice tune 1 70.154000", "5000000C");
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 70154000.0) == -RIG_ERJCTED);
+    TEST_CHECK(rig_get_split_freq(rig, RIG_VFO_CURR, &freq) == RIG_OK);
+    TEST_CHECK(freq == 14200000.0);
     TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 10368100000.0) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 1 10368.100000 autopan=1"));
     TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 0) == -RIG_EINVAL);
-    TEST_CHECK(smartsdr_mock_count(&m, "slice tune ") == 2);
+    TEST_CHECK(smartsdr_mock_count(&m, "slice tune ") == 3);
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 0"));
     TEST_MSG("the receive slice must stay where it is");
 

@@ -1831,6 +1831,12 @@ static void test_iq_receive_iq_model_startup_probe_and_first_real_tune_centers_p
     TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 14080000.0) == RIG_OK);
     TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 center="));
 
+    /* A refusal leaves the current IQ stream on its accepted center. */
+    smartsdr_mock_fail(&m, "slice tune 1 70.154000", "5000000C");
+    TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 70154000.0) == -RIG_ERJCTED);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "display pan set 0x40000001 center="));
+    TEST_CHECK(stream_center_freq(iq) == 14074000.0);
+
     /* Band change recenters normally. */
     smartsdr_mock_forget(&m);
     TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 432174000.0) == RIG_OK);
