@@ -53,13 +53,17 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
     {
         priv->split_created_slice = -1;
     }
-    if (priv->split_tx_slice == slice)
+    if (priv->selected_sub == slice || priv->slicenum == slice)
+    {
+        priv->selected_sub = -1;
+    }
+    if (priv->split_tx_slice == slice || priv->slicenum == slice)
     {
         priv->split_tx_slice = -1;
     }
     if (priv->slicenum == slice)
     {
-        priv->props[SMARTSDR_P_TX].seen = 0;
+        smartsdr_props_clear_slice(priv);
         if (priv->own_slice)
         {
             priv->own_slice_bound = 0;
@@ -69,7 +73,6 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
             priv->iq_pan_id = 0U;
             priv->iq_center_pending = 0;
             priv->pan_center_hz = 0.0;
-            smartsdr_props_clear_slice(priv);
         }
     }
     if (priv->opened_slice == slice)
@@ -238,35 +241,33 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
 }
 
 
+static int main_owned_by_client(const struct smartsdr_priv_data *priv)
+{
+    return smartsdr_main_slice_bound(priv) && priv->client_handle
+           && priv->slices[priv->slicenum].client_handle == priv->client_handle;
+}
+
+
 int smartsdr_tx_slice(const struct smartsdr_priv_data *priv)
 {
     int i;
 
-    /* An explicit configuration wins over whichever slice holds tx=1, for
-     * reporting as well as for commands. */
-    if (priv->split_slice_override >= 0
-            && priv->split_slice_override < SMARTSDR_MAX_SLICES
-            && priv->split_slice_override != priv->slicenum)
+    /* Each GUI client can have its own active TX slice at login. It only
+     * implies split when this client also owns the receive slice. */
+    if (!main_owned_by_client(priv))
     {
-        return priv->split_slice_override;
+        return -1;
     }
 
     for (i = 0; i < SMARTSDR_MAX_SLICES; i++)
     {
         if (priv->slices[i].in_use && priv->slices[i].tx_order
-                && priv->client_handle
                 && priv->slices[i].client_handle == priv->client_handle)
         {
             return i;
         }
     }
 
-    if (smartsdr_main_slice_bound(priv)
-            && priv->slices[priv->slicenum].in_use
-            && priv->slices[priv->slicenum].tx_order)
-    {
-        return priv->slicenum;
-    }
     return -1;
 }
 
@@ -312,30 +313,21 @@ int smartsdr_vfo_is_sub(vfo_t vfo)
 int smartsdr_sub_slice(RIG *rig, int create)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    int usable = 0;
     int slice;
 
     smartsdr_state_lock(priv);
     slice = smartsdr_effective_tx_slice(priv);
 
-    if (slice >= 0 && slice != priv->slicenum
-            && (priv->slices[slice].in_use || slice == priv->split_slice_override))
+    if (slice == priv->slicenum)
     {
-        /* A configured slice may not have been reported yet; trust the
-         * configuration and let the command fail if it truly is absent. */
-        usable = (priv->slices[slice].in_use || !create);
+        slice = -1;
     }
 
     smartsdr_state_unlock(priv);
 
-    if (usable)
+    if (slice >= 0 || !create)
     {
         return slice;
-    }
-
-    if (!create)
-    {
-        return -1;
     }
 
     if (smartsdr_create_split_slice(rig) != RIG_OK)
@@ -394,21 +386,13 @@ pbwidth_t smartsdr_slice_width(const struct smartsdr_priv_data *priv)
 }
 
 
-/* PTT is the radio-wide interlock state, but only reported for this rig when
- * its slice holds the transmitter. */
 int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
 {
-    if (priv->split_slice_override >= 0
-            && priv->split_slice_override < SMARTSDR_MAX_SLICES
-            && priv->split_slice_override != priv->slicenum)
-    {
-        return priv->split_slice_override;
-    }
-
     if (priv->split_tx_slice >= 0
             && priv->split_tx_slice < SMARTSDR_MAX_SLICES
             && priv->split_tx_slice != priv->slicenum
-            && priv->slices[priv->split_tx_slice].in_use)
+            && (priv->split_tx_slice == priv->split_slice_override
+                || priv->slices[priv->split_tx_slice].in_use))
     {
         return priv->split_tx_slice;
     }
@@ -424,7 +408,8 @@ int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv)
         return 0;
     }
 
-    return !priv->own_slice || priv->own_slice_bound != 0;
+    return priv->slices[priv->slicenum].in_use
+           && (!priv->own_slice || priv->own_slice_bound);
 }
 
 
@@ -746,6 +731,7 @@ static int create_split_slice(RIG *rig)
     {
         note_tx_slice(priv, created);
         priv->split_tx_slice = created;
+        priv->selected_sub = -1;
     }
     else
     {
@@ -1009,13 +995,10 @@ int smartsdr_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split, vfo_t *tx_vfo)
 
     smartsdr_state_lock(priv);
     tx_slice = smartsdr_effective_tx_slice(priv);
-    smartsdr_state_unlock(priv);
-
     *split = (tx_slice >= 0 && tx_slice != priv->slicenum)
              ? RIG_SPLIT_ON : RIG_SPLIT_OFF;
+    smartsdr_state_unlock(priv);
 
-    /* Transmit is on another slice exactly when split is on, and another slice
-     * is what this backend calls Sub. */
     *tx_vfo = (*split == RIG_SPLIT_ON) ? RIG_VFO_SUB : RIG_VFO_MAIN;
 
     RETURNFUNC(RIG_OK);
@@ -1120,19 +1103,17 @@ static int set_split(RIG *rig, split_t split)
         smartsdr_state_lock(priv);
         if (smartsdr_main_slice_bound(priv) && priv->slicenum == main_slice)
         {
-            if (!priv->slices[main_slice].client_handle)
-            {
-                priv->slices[main_slice].client_handle = priv->client_handle;
-            }
             note_tx_slice(priv, main_slice);
         }
         priv->split_tx_slice = -1;
+        priv->selected_sub = -1;
         smartsdr_state_unlock(priv);
         return remove_owned_slice(rig, &priv->split_created_slice);
     }
 
     smartsdr_state_lock(priv);
-    tx_slice = smartsdr_effective_tx_slice(priv);
+    tx_slice = priv->split_slice_override >= 0
+               ? priv->split_slice_override : smartsdr_effective_tx_slice(priv);
     if (tx_slice >= 0 && tx_slice != priv->slicenum)
     {
         priv->split_tx_slice = tx_slice;
@@ -1166,7 +1147,8 @@ int smartsdr_set_vfo(RIG *rig, vfo_t vfo)
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     int is_sub = smartsdr_vfo_is_sub(vfo);
     char cmd[64];
-    int slice;
+    int slice, main_slice, retval;
+    uint64_t incarnation, main_incarnation;
 
     ENTERFUNC;
 
@@ -1175,31 +1157,39 @@ int smartsdr_set_vfo(RIG *rig, vfo_t vfo)
         RETURNFUNC(-RIG_EINVAL);
     }
 
-    if (is_sub)
+    slice = is_sub ? smartsdr_sub_slice(rig, 1) : -1;
+    smartsdr_state_lock(priv);
+    main_slice = priv->slicenum;
+    if (!is_sub)
     {
-        slice = smartsdr_sub_slice(rig, 1);
-
-        if (slice < 0)
-        {
-            RETURNFUNC(-RIG_ENAVAIL);
-        }
+        slice = main_slice;
     }
-    else
+    if (!smartsdr_main_slice_bound(priv) || slice < 0
+            || (is_sub && slice != smartsdr_effective_tx_slice(priv)))
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+    incarnation = priv->slices[slice].incarnation;
+    main_incarnation = priv->slices[main_slice].incarnation;
+    smartsdr_state_unlock(priv);
+    snprintf(cmd, sizeof(cmd), "slice set %d active=1", slice);
+    retval = smartsdr_transaction_resp(rig, cmd, NULL, 0);
+    if (retval == RIG_OK)
     {
         smartsdr_state_lock(priv);
-        if (!smartsdr_main_slice_bound(priv))
+        if (priv->slicenum == main_slice && priv->slices[slice].incarnation == incarnation
+                && priv->slices[main_slice].incarnation == main_incarnation)
         {
-            smartsdr_state_unlock(priv);
-            RETURNFUNC(-RIG_ENAVAIL);
+            priv->selected_sub = is_sub ? slice : -1;
         }
-        slice = priv->slicenum;
+        else
+        {
+            retval = -RIG_ENAVAIL;
+        }
         smartsdr_state_unlock(priv);
     }
-
-    /* active= marks the slice the radio considers selected, and like tx= the
-     * radio clears it on every other slice by itself. */
-    snprintf(cmd, sizeof(cmd), "slice set %d active=1", slice);
-    RETURNFUNC(smartsdr_transaction_resp(rig, cmd, NULL, 0));
+    RETURNFUNC(retval);
 }
 
 
@@ -1210,10 +1200,12 @@ int smartsdr_get_vfo(RIG *rig, vfo_t *vfo)
 
     ENTERFUNC;
 
-    sub = smartsdr_sub_slice(rig, 0);
-
     smartsdr_state_lock(priv);
-    *vfo = (sub >= 0 && priv->slices[sub].active) ? RIG_VFO_SUB : RIG_VFO_MAIN;
+    sub = smartsdr_effective_tx_slice(priv);
+    /* Both stations can report active=1 simultaneously. */
+    *vfo = (sub >= 0 && sub != priv->slicenum
+            && (main_owned_by_client(priv) ? priv->slices[sub].active
+                : priv->selected_sub == sub)) ? RIG_VFO_SUB : RIG_VFO_MAIN;
     smartsdr_state_unlock(priv);
 
     RETURNFUNC(RIG_OK);

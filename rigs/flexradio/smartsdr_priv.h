@@ -226,6 +226,7 @@ struct smartsdr_priv_data
     uint64_t tx_order;                  /* orders TX reports across partial slice status */
     int split_created_slice;            /* slice we created for split, else -1 */
     int split_tx_slice;                 /* TX slice selected for split, else -1 */
+    int selected_sub;                   /* explicit VFO choice across stations, else -1 */
     int opened_slice;                   /* slice we created at open, else -1 */
     uint8_t slice_explicit;             /* the slice was named, not defaulted */
     uint8_t own_slice;                  /* model: bind only a slice owned by this client */

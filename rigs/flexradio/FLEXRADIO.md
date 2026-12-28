@@ -92,7 +92,7 @@ connects.
 | `spectrum` | 0/1 | 0 | Deliver panadapter FFT as Hamlib spectrum lines. See §8. |
 | `nat_traversal` | 0/1 | 0 | Ask the radio to learn the client's NAT-translated UDP address (`client udp_register`) instead of being told a local port (`client udpport`). Needed **only** when reaching the radio through manual port forwarding. Leave 0 on a LAN. |
 | `auto_reconnect` | 0/1 | 0 | Rebuild the control session after the radio stops answering. See §10. |
-| `split_slice` | A–H | *(empty)* | Select the named transmit slice for split. Empty reuses a TX slice belonging to this client or creates one when split is enabled. |
+| `split_slice` | A–H | *(empty)* | Select a transmit slice. Split off returns to Main and remembers this choice for the next split. Empty allows automatic pairing within this station. |
 | `status_timeout` | ms | 0 | Treat a value the radio reported as stale after this long, so reads report it unavailable. 0 keeps values indefinitely, which suits a radio that pushes status changes. |
 | `liveness_timeout` | ms, 500–3600000 | 20000 | Silence from the radio for this long declares the session lost. See §10. |
 | `vita_port` | 1–65535 | 4991 | UDP port the radio receives transmit data on, and the port the client prefers for its own socket. If the local port is busy, the client automatically registers a free port. Change this setting only if the radio listens on a different port. |
@@ -187,16 +187,17 @@ aliases.**
 | Main (or A) | this model's slice |
 | Sub (or B) | the transmit slice |
 | `set_vfo` | `slice set <n> active=1` |
-| `set_split_vfo` ON | reuse this client’s existing separate TX slice, or create one and set `tx=1` on it |
+| `set_split_vfo` ON | reuse a separate TX slice when this client owns both slices, or create a split slice and set `tx=1` on it |
 | `set_split_vfo` OFF | `tx=1` back on this slice, remove the created slice |
 | `set_split_freq` / `set_split_mode` | tune / set the transmit slice |
 | `RIG_OP_CPY` | copy this slice's frequency to the transmit slice |
 | `RIG_OP_TOGGLE` | exchange the two slices' frequencies |
 
-The Sub VFO resolves to `split_slice` if set, else the selected split slice or a TX slice owned by this client,
-else a slice created on demand — **only when writing**. Reading a Sub VFO that
-does not exist reports unavailable rather than creating a slice as a side
-effect.
+When the generic SmartSDR model or a named slice uses another station's receiver,
+the slice assigned to Hamlib at login is independent. Both can report `tx=1` and
+`active=1`. Main stays current until the application selects Sub. Use `split_slice`
+to name an existing split transmitter or enable split to create a separate slice.
+Reading an absent Sub VFO reports unavailable without creating a slice.
 
 ```sh
 rigctl -m 23005 -r 192.168.0.252:4992

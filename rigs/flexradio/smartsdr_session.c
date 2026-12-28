@@ -396,7 +396,8 @@ int smartsdr_control_start(RIG *rig)
     memset(priv->slices, 0, sizeof(priv->slices));
     smartsdr_props_clear_slice(priv);
     priv->split_created_slice = -1;
-    priv->split_tx_slice = -1;
+    priv->split_tx_slice = priv->split_slice_override;
+    priv->selected_sub = -1;
     priv->opened_slice = -1;
     priv->own_slice_bound = 0;
     priv->client_handle = 0;
@@ -1411,6 +1412,8 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     pbwidth_t cache_width = 0;
     int mirror_freq = 0;
     int mirror_mode = 0;
+    int main_slice, routed, invalidate, reset_route = 0;
+    uint64_t incarnation;
 
     smartsdr_state_lock(priv);
 
@@ -1470,18 +1473,26 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         smartsdr_state_unlock(priv);
         return RIG_OK;
     }
+    main_slice = slice == priv->slicenum;
+    routed = priv->slices[slice].in_use
+             && (main_slice || slice == smartsdr_effective_tx_slice(priv));
+    incarnation = priv->slices[slice].incarnation;
     smartsdr_slice_info_absorb(priv, (int)slice, s);
+    invalidate = routed && incarnation != priv->slices[slice].incarnation;
+    if (invalidate)
+    {
+        int tx = smartsdr_effective_tx_slice(priv);
+        reset_route = tx < 0 || tx == priv->slicenum;
+    }
     if (!priv->slices[slice].in_use && smartsdr_status_find(s, "in_use"))
     {
-        smartsdr_state_unlock(priv);
-        return RIG_OK;
+        goto mirror_cache;
     }
 
     smartsdr_slice_props_absorb(priv, (int)slice, s);
     if ((priv->own_slice && !priv->own_slice_bound) || slice != priv->slicenum)
     {
-        smartsdr_state_unlock(priv);
-        return RIG_OK;
+        goto mirror_cache;
     }
 
     /* Use " pan=" so audio_pan=... is not mistaken for pan=. */
@@ -1526,9 +1537,24 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         cache_width = smartsdr_slice_width(priv);
     }
 
+mirror_cache:
     smartsdr_state_unlock(priv);
 
-    /* Mirror into the frontend cache so cached reads agree with the backend. */
+    /* A released slice number can immediately name a different receiver. */
+    if (invalidate)
+    {
+        rig_invalidate_cache(rig);
+        if (main_slice)
+        {
+            rig_set_cache_freq(rig, RIG_VFO_MAIN, RIG_FREQ_NONE);
+        }
+        rig_set_cache_freq(rig, RIG_VFO_SUB, RIG_FREQ_NONE);
+        if (reset_route)
+        {
+            rig_observe_current_vfo(rig, RIG_VFO_MAIN);
+            rig_set_split_routing_state(rig, RIG_SPLIT_OFF, RIG_VFO_MAIN, RIG_VFO_MAIN);
+        }
+    }
     if (mirror_freq)
     {
         rig_set_cache_freq(rig, RIG_VFO_A, cache_freq);

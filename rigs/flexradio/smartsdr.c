@@ -249,6 +249,7 @@ int smartsdr_init(RIG *rig)
     priv->rfgain_step = 8;
     priv->split_created_slice = -1;
     priv->split_tx_slice = -1;
+    priv->selected_sub = -1;
     /* calloc's 0 is stdin, which is a real fd to close by mistake. */
     priv->udp_sock = -1;
     priv->opened_slice = -1;

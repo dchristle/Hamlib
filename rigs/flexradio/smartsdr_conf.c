@@ -88,9 +88,8 @@ const struct confparams smartsdr_config_params[] =
     },
     {
         TOK_SPLIT_SLICE, "split_slice", "Split transmit slice",
-        "Slice letter A-H to treat as the transmit slice for split, instead of "
-        "whichever slice the radio has marked as transmitting. Empty follows "
-        "the radio.",
+        "Slice letter A-H to use for split. Empty reuses a TX slice only "
+        "when this client owns both receivers.",
         "", RIG_CONF_STRING, {}
     },
     {
@@ -312,7 +311,14 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
     case TOK_SPLIT_SLICE:
         if (val == NULL || val[0] == '\0')
         {
-            priv->split_slice_override = -1;
+            smartsdr_state_lock(priv);
+            if (priv->split_slice_override >= 0)
+            {
+                priv->split_tx_slice = -1;
+                priv->selected_sub = -1;
+                priv->split_slice_override = -1;
+            }
+            smartsdr_state_unlock(priv);
             return RIG_OK;
         }
 
@@ -334,7 +340,11 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
                 return -RIG_EINVAL;
             }
 
+            smartsdr_state_lock(priv);
             priv->split_slice_override = n;
+            priv->split_tx_slice = n;
+            priv->selected_sub = -1;
+            smartsdr_state_unlock(priv);
         }
 
         return RIG_OK;

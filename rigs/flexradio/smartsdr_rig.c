@@ -329,6 +329,11 @@ int smartsdr_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     }
 
     smartsdr_state_lock(priv);
+    if (!smartsdr_main_slice_bound(priv))
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
     *freq = smartsdr_slice_freq(priv);
     smartsdr_state_unlock(priv);
 
