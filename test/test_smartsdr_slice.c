@@ -708,16 +708,45 @@ static void test_split_beside_another_station(void)
     struct smartsdr_mock m;
     RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
     vfo_t vfo;
+    ptt_t ptt = RIG_PTT_OFF;
+    char ping[] = "ping";
 
     check_main(rig, RIG_SPLIT_OFF, 10368200000.0);
     smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_fail(&m, "slice set 0 active=1", "5000000D");
     TEST_ASSERT(rig_set_split_freq_mode(rig, RIG_VFO_CURR, 10368201500.0,
                                          RIG_MODE_PKTUSB, RIG_PASSBAND_NOCHANGE) == RIG_OK);
     TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 2 txant=XVTA", "slice set 2 tx=1"));
     TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2 10368.201500"));
     TEST_CHECK(smartsdr_mock_saw(&m, "slice set 2 mode=DIGU"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 active=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
     check_main(rig, RIG_SPLIT_ON, 10368200000.0);
 
+    /* Keying while split beside another station targets our created slice 2
+     * (DAX + xmit 1), never touching foreign slice 0, and get_ptt ignores
+     * interlock transmissions from the other station. */
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 3 slice=2 tx=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0xDEADBEEF "
+                              "state=TRANSMITTING source=SW");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0x"
+                              SMARTSDR_MOCK_HANDLE
+                              " state=TRANSMITTING source=SW");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
     smartsdr_mock_on_cmd_status(&m, "slice set 2 active=1", "slice 2 active=1", 0, 0);
     smartsdr_mock_on_cmd_status(&m, "slice set 0 active=1", "slice 0 active=1", 0, 0);
     TEST_ASSERT(rig_set_vfo(rig, RIG_VFO_SUB) == RIG_OK);
@@ -725,13 +754,103 @@ static void test_split_beside_another_station(void)
     TEST_CHECK(vfo == RIG_VFO_SUB);
     TEST_ASSERT(rig_set_vfo(rig, RIG_VFO_MAIN) == RIG_OK);
     check_main(rig, RIG_SPLIT_ON, 10368200000.0);
+
+    smartsdr_mock_fail(&m, "slice set 0 tx=1", "5000000D");
+    smartsdr_mock_forget(&m);
     TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
                                   RIG_VFO_MAIN) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
     TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 2"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove 1"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1"));
     smartsdr_mock_push_status(&m, "slice 1 tx=1 active=1 RF_frequency=14.125");
     wait_for_slice_frequency(rig, 1, 14125000);
+    check_main(rig, RIG_SPLIT_OFF, 10368200000.0);
+
+    /* Back in simplex on foreign slice 0, PTT must refuse rather than keying
+     * our login slice 1 on 14.125 MHz. */
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 1"));
+    close_on_mock(rig, &m);
+}
+
+
+/* If foreign Main disappears while slice set <created> tx=1 is in flight,
+ * split creation must reject and clean up the created slice rather than
+ * attaching split to a gone or replaced Main receiver. */
+static void test_foreign_main_loss_during_split_create_cleans_up(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    split_t split = RIG_SPLIT_ON;
+    vfo_t tx_vfo = RIG_VFO_SUB;
+
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_on_cmd_status(&m, "slice set 2 tx=1",
+                                "slice 0 in_use=0", 0, 0);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                 RIG_VFO_SUB) == -RIG_ENAVAIL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 2"));
+    TEST_ASSERT(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx_vfo) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+    close_on_mock(rig, &m);
+}
+
+
+/* If Main learns a foreign owner mid-split-create, the backend must re-check
+ * ownership before sending cross-client active=1. */
+static void test_main_foreign_owner_learned_during_split_create(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=10368.200000 "
+           "mode=DIGU tx=1 active=1 txant=XVTA");
+    rig = open_model_on_mock(&m, RIG_MODEL_SMARTSDR_A);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+    smartsdr_mock_reply(&m, "slice create", "2");
+    smartsdr_mock_on_cmd_status(&m, "slice create",
+                                "slice 0 client_handle=0xDEADBEEF", 0, 0);
+    smartsdr_mock_fail(&m, "slice set 0 active=1", "5000000D");
+    smartsdr_mock_forget(&m);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 active=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
+    check_main(rig, RIG_SPLIT_ON, 10368200000.0);
+    close_on_mock(rig, &m);
+}
+
+
+/* If removing the owned split slice fails on foreign-Main teardown, live split
+ * routing must stay intact so the backend matches the radio and retry works. */
+static void test_failed_foreign_split_teardown_preserves_routing(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+
+    smartsdr_mock_reply(&m, "slice create", "2");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    check_main(rig, RIG_SPLIT_ON, 10368200000.0);
+
+    smartsdr_mock_fail(&m, "slice remove 2", "5000000D");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_MAIN) != RIG_OK);
+    check_main(rig, RIG_SPLIT_ON, 10368200000.0);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                  RIG_VFO_MAIN) == RIG_OK);
     check_main(rig, RIG_SPLIT_OFF, 10368200000.0);
     close_on_mock(rig, &m);
 }
@@ -1150,6 +1269,9 @@ TEST_LIST =
     { "invalid_sub_mode_does_not_create_split", test_invalid_sub_mode_does_not_create_split },
     { "refused_split_mode_preserves_routing", test_refused_split_mode_preserves_routing },
     { "split_beside_another_station", test_split_beside_another_station },
+    { "foreign_main_loss_during_split_create_cleans_up", test_foreign_main_loss_during_split_create_cleans_up },
+    { "main_foreign_owner_learned_during_split_create", test_main_foreign_owner_learned_during_split_create },
+    { "failed_foreign_split_teardown_preserves_routing", test_failed_foreign_split_teardown_preserves_routing },
     { "configured_split_beside_another_station", test_configured_split_beside_another_station },
     { "main_slice_loss_discards_split", test_main_slice_loss_discards_split },
     { "split_mode_sends_the_width_after_the_mode", test_split_mode_sends_the_width_after_the_mode },

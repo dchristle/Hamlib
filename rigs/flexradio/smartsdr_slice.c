@@ -651,7 +651,7 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
     char mode[sizeof(priv->props[0].sval)];
     freq_t freq;
     int created, main_slice;
-    int have_txant = 0, newly_created = 0;
+    int have_txant = 0, newly_created = 0, main_foreign = 0;
     uint64_t created_incarnation = 0, main_incarnation;
     int retval;
 
@@ -664,6 +664,7 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
     created = priv->split_created_slice;
     main_slice = priv->slicenum;
     main_incarnation = priv->slices[main_slice].incarnation;
+    main_foreign = smartsdr_slice_owned_by_other(priv, main_slice);
     if (created >= 0)
     {
         created_incarnation = priv->slices[created].incarnation;
@@ -755,9 +756,31 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
         return retval;
     }
 
-    /* Creating a slice on SmartSDR makes it the active slice. Enabling split
-     * must leave the bound receiver as the active VFO so get_vfo() stays on
-     * Main and clients polling RIG_VFO_CURR keep reading the receive slice. */
+    /* Re-check Main's identity and ownership after the blocking setup commands
+     * above: Main may have disappeared or learned a foreign owner in flight. */
+    {
+        int valid;
+
+        smartsdr_state_lock(priv);
+        valid = priv->split_created_slice == created
+                && priv->slices[created].incarnation == created_incarnation
+                && smartsdr_main_slice_bound(priv)
+                && priv->slicenum == main_slice
+                && priv->slices[main_slice].incarnation == main_incarnation;
+        main_foreign = smartsdr_slice_owned_by_other(priv, main_slice);
+        smartsdr_state_unlock(priv);
+        if (!valid)
+        {
+            (void)remove_owned_slice(rig, &priv->split_created_slice);
+            return -RIG_ENAVAIL;
+        }
+    }
+
+    /* Creating a slice on SmartSDR makes it the active slice for this client.
+     * When this client also owns the bound receiver, restore Main as active so
+     * get_vfo() stays on Main. When another station owns Main, leave its
+     * active slice untouched; get_vfo() already tracks selected_sub instead. */
+    if (!main_foreign)
     {
         struct split_active_assignment active_set = {
             priv, created, created_incarnation, main_slice, main_incarnation, 0
@@ -772,8 +795,19 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
         }
         if (retval != RIG_OK)
         {
-            snprintf(cmd, sizeof(cmd), "slice set %d tx=1", main_slice);
-            (void)smartsdr_transaction_resp(rig, cmd, NULL, 0);
+            int restore_main_tx;
+
+            smartsdr_state_lock(priv);
+            restore_main_tx = smartsdr_main_slice_bound(priv)
+                              && priv->slicenum == main_slice
+                              && priv->slices[main_slice].incarnation == main_incarnation
+                              && !smartsdr_slice_owned_by_other(priv, main_slice);
+            smartsdr_state_unlock(priv);
+            if (restore_main_tx)
+            {
+                snprintf(cmd, sizeof(cmd), "slice set %d tx=1", main_slice);
+                (void)smartsdr_transaction_resp(rig, cmd, NULL, 0);
+            }
             (void)remove_owned_slice(rig, &priv->split_created_slice);
             return retval;
         }
@@ -781,7 +815,10 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
 
     smartsdr_state_lock(priv);
     if (priv->split_created_slice == created
-            && priv->slices[created].incarnation == created_incarnation)
+            && priv->slices[created].incarnation == created_incarnation
+            && smartsdr_main_slice_bound(priv)
+            && priv->slicenum == main_slice
+            && priv->slices[main_slice].incarnation == main_incarnation)
     {
         note_tx_slice(priv, created);
         priv->split_tx_slice = created;
@@ -792,6 +829,11 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
         retval = -RIG_ENAVAIL;
     }
     smartsdr_state_unlock(priv);
+
+    if (retval != RIG_OK)
+    {
+        (void)remove_owned_slice(rig, &priv->split_created_slice);
+    }
 
     return retval;
 }
@@ -1151,6 +1193,7 @@ static int set_split(RIG *rig, split_t split)
     if (split == RIG_SPLIT_OFF)
     {
         int main_slice;
+        int main_foreign;
 
         smartsdr_state_lock(priv);
         if (!smartsdr_main_slice_bound(priv))
@@ -1159,7 +1202,24 @@ static int set_split(RIG *rig, split_t split)
             return -RIG_ENAVAIL;
         }
         main_slice = priv->slicenum;
+        main_foreign = smartsdr_slice_owned_by_other(priv, main_slice);
         smartsdr_state_unlock(priv);
+
+        if (main_foreign)
+        {
+            /* Keep live split routing intact if removing the owned split
+             * slice fails, so the backend stays aligned with the radio. */
+            retval = remove_owned_slice(rig, &priv->split_created_slice);
+            if (retval != RIG_OK)
+            {
+                return retval;
+            }
+            smartsdr_state_lock(priv);
+            priv->split_tx_slice = -1;
+            priv->selected_sub = -1;
+            smartsdr_state_unlock(priv);
+            return RIG_OK;
+        }
 
         snprintf(cmd, sizeof(cmd), "slice set %d tx=1", main_slice);
         retval = smartsdr_transaction_resp(rig, cmd, NULL, 0);
