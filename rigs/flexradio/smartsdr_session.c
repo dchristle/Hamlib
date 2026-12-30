@@ -399,6 +399,9 @@ int smartsdr_control_start(RIG *rig)
     priv->split_tx_slice = priv->split_slice_override;
     priv->selected_sub = -1;
     priv->opened_slice = -1;
+    priv->dax_tx_routed_slice = -1;
+    priv->interlock_tx_client_handle = 0U;
+    priv->interlock_tx_client_handle_seen = 0;
     priv->own_slice_bound = 0;
     priv->client_handle = 0;
     priv->slice_pan_id = 0U;
@@ -1456,7 +1459,31 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     /* The interlock object carries the radio-wide transmit state. */
     if (strstr(s, "|interlock ") != NULL)
     {
+        const char *v;
+
         smartsdr_props_absorb(priv, SMARTSDR_OBJ_INTERLOCK, s);
+        v = smartsdr_status_find(s, "tx_client_handle");
+        if (v != NULL)
+        {
+            char *end;
+            unsigned long long handle = strtoull(v, &end, 0);
+
+            if (end != v && handle <= UINT32_MAX
+                    && (*end == ' ' || *end == '\0'
+                        || *end == '\r' || *end == '\n'))
+            {
+                priv->interlock_tx_client_handle = (uint32_t)handle;
+                priv->interlock_tx_client_handle_seen = 1;
+            }
+        }
+        else if (smartsdr_status_find(s, "state") != NULL
+                 && priv->props[SMARTSDR_P_STATE].seen
+                 && (strcmp(priv->props[SMARTSDR_P_STATE].sval, "RECEIVE") == 0
+                     || strcmp(priv->props[SMARTSDR_P_STATE].sval, "READY") == 0))
+        {
+            priv->interlock_tx_client_handle = 0U;
+            priv->interlock_tx_client_handle_seen = 0;
+        }
     }
 
     slicep = strstr(s, "|slice ");
@@ -1594,7 +1621,9 @@ static int smartsdr_reestablish(RIG *rig)
     smartsdr_state_lock(priv);
     priv->session_gen++;
     priv->tx_dax_enabled = 0;
-    priv->dax_tx_routed = 0;
+    priv->dax_tx_routed_slice = -1;
+    priv->interlock_tx_client_handle = 0U;
+    priv->interlock_tx_client_handle_seen = 0;
     priv->client_handle = 0;
     smartsdr_state_unlock(priv);
 

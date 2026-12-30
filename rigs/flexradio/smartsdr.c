@@ -250,6 +250,7 @@ int smartsdr_init(RIG *rig)
     priv->split_created_slice = -1;
     priv->split_tx_slice = -1;
     priv->selected_sub = -1;
+    priv->dax_tx_routed_slice = -1;
     /* calloc's 0 is stdin, which is a real fd to close by mistake. */
     priv->udp_sock = -1;
     priv->opened_slice = -1;
@@ -351,7 +352,9 @@ static int smartsdr_open_session(RIG *rig)
     /* A new session starts healthy with no DAX routing of its own. */
     priv->session_lost = 0;
     priv->session_lost_reason = RIG_COMM_REASON_NONE;
-    priv->dax_tx_routed = 0;
+    priv->dax_tx_routed_slice = -1;
+    priv->interlock_tx_client_handle = 0U;
+    priv->interlock_tx_client_handle_seen = 0;
 
     rp->timeout = (saved_timeout > 8000) ? saved_timeout : 8000;
 

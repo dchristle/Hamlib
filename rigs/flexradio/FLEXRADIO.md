@@ -219,11 +219,15 @@ it disappears or split is disabled.
 takes `tx=1` for this rig's own slice, so programs running on different
 slices (one per model A–H) each transmit on their own. Automatic selection uses the owner handle assigned to this Hamlib connection.
 Choosing a receive slice owned by a different station does not grant control of
-that station’s TX slice. An explicit `split_slice` names the target, subject to
-the radio’s ownership checks.
+that station’s TX slice: because `xmit 1` keys the sending GUI client's own
+transmit slice in multiFLEX, keying a slice owned by another station is refused
+rather than transmitting on Hamlib's login slice. Enabling split creates a
+transmit slice owned by this client, and DAX TX routing targets the resolved
+transmit slice.
 Unkeying only sends `xmit 0`: it is never refused and never moves the
 transmitter. `get_ptt` reports transmitting when the radio transmits on this
-rig's slice or on its split slice.
+rig's resolved transmit slice and, when the interlock status names
+`tx_client_handle`, that handle matches the slice's owner.
 
 For small transmit offsets there is also `RIG_FUNC_XIT` with `xit_freq`, which
 shifts transmit within a single slice and needs no second slice at all.

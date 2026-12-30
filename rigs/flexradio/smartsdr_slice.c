@@ -79,6 +79,10 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
     {
         priv->opened_slice = -1;
     }
+    if (priv->dax_tx_routed_slice == slice)
+    {
+        priv->dax_tx_routed_slice = -1;
+    }
 }
 
 /* The TX flag and its owner may arrive in separate status lines. The last
@@ -426,24 +430,42 @@ int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv)
 }
 
 
-/* Transmitting counts for this rig when its own or selected split slice holds TX. */
+int smartsdr_slice_owned_by_other(const struct smartsdr_priv_data *priv,
+                                  int slice)
+{
+    return slice >= 0 && slice < SMARTSDR_MAX_SLICES
+           && priv->client_handle != 0U
+           && priv->slices[slice].client_handle != 0U
+           && priv->slices[slice].client_handle != priv->client_handle;
+}
+
+
+/* Transmitting counts for this rig when its resolved TX slice holds TX and,
+ * if the interlock reports a transmitting client, that handle matches the
+ * slice's owner rather than another multiFLEX station. */
 int smartsdr_slice_ptt(const struct smartsdr_priv_data *priv)
 {
-    int split_slice = smartsdr_own_split_slice(priv);
-    int ours = priv->props[SMARTSDR_P_TX].seen
-               && priv->props[SMARTSDR_P_TX].ival != 0;
+    int tx_slice = smartsdr_ptt_slice(priv);
+    uint32_t slice_owner;
 
-    if (!ours && split_slice >= 0 && split_slice < SMARTSDR_MAX_SLICES)
-    {
-        ours = priv->slices[split_slice].tx_order != 0;
-    }
-
-    if (!ours)
+    if (tx_slice < 0 || !smartsdr_slice_holds_tx(priv, tx_slice))
     {
         return 0;
     }
 
-    return strcmp(priv->props[SMARTSDR_P_STATE].sval, "TRANSMITTING") == 0;
+    if (strcmp(priv->props[SMARTSDR_P_STATE].sval, "TRANSMITTING") != 0)
+    {
+        return 0;
+    }
+
+    slice_owner = priv->slices[tx_slice].client_handle;
+    if (priv->interlock_tx_client_handle_seen && slice_owner != 0U
+            && priv->interlock_tx_client_handle != slice_owner)
+    {
+        return 0;
+    }
+
+    return 1;
 }
 
 

@@ -55,6 +55,8 @@ extern int smartsdr_slice_ptt(const struct smartsdr_priv_data *priv);
  * the state lock. */
 extern int smartsdr_slice_holds_tx(const struct smartsdr_priv_data *priv,
                                    int slice);
+extern int smartsdr_slice_owned_by_other(const struct smartsdr_priv_data *priv,
+                                         int slice);
 
 /* Main is this rig's slice, Sub is the transmit slice; A/B are accepted as
  * aliases. Returns 1 for Sub, 0 for Main, -1 if the VFO is not one of them. */

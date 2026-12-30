@@ -38,6 +38,7 @@
 #include "idx_builtin.h"
 
 #include "smartsdr_mock.h"
+#include "smartsdr_session.h"
 
 #define MOCK_TIMEOUT_MS   "300"
 #define MOCK_LIVENESS_MS  "5000"
@@ -508,9 +509,215 @@ void test_ptt_in_split_keys_the_split_slice(void)
 
     /* Split already moved the transmitter, so keying leaves it there. */
     TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 2 slice=1 tx=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
     TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
     TEST_MSG("keying in split must not take the transmitter back");
+
+    close_on_mock(rig, &m);
+}
+
+
+/* In multiFLEX, xmit 1 keys the sending GUI client's own station TX slice.
+ * Keying a slice owned by another station must be refused instead of keying
+ * Hamlib's login slice on another band/antenna. */
+void test_ptt_refuses_foreign_owned_slice_without_keying(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    char path[64];
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=10368.100000 "
+           "client_handle=0xDEADBEEF mode=DIGU tx=1 active=1 txant=XVTA");
+    smartsdr_mock_on_cmd_status(&m, "sub slice all",
+                                "slice 1 in_use=1 RF_frequency=14.100000 "
+                                "client_handle=0x" SMARTSDR_MOCK_HANDLE
+                                " mode=USB tx=1 active=1 txant=ANT1", 0, 0);
+
+    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    TEST_ASSERT(rig != NULL);
+    smartsdr_mock_pathname(&m, path, sizeof(path));
+    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), path);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), MOCK_TIMEOUT_MS);
+    rig_set_conf(rig, rig_token_lookup(rig, "retry"), "0");
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout_retry"), "0");
+    rig_set_conf(rig, rig_token_lookup(rig, "liveness_timeout"),
+                 MOCK_LIVENESS_MS);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 1"));
+
+    /* Unkeying is still allowed so teardown never fails. */
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+
+    close_on_mock(rig, &m);
+}
+
+
+/* Switching between simplex and split must re-route DAX TX to the active TX
+ * slice rather than caching a boolean tied to the receive slice. */
+void test_ptt_reroutes_dax_when_switching_between_simplex_and_split(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "slice create", "1");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 2 slice=1 tx=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                  RIG_VFO_MAIN) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    close_on_mock(rig, &m);
+}
+
+
+/* When interlock reports tx_client_handle, another multiFLEX station keying
+ * must not make this rig's get_ptt() report RIG_PTT_ON. */
+void test_ptt_readback_filters_interlock_by_tx_client_handle(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    ptt_t ptt = RIG_PTT_ON;
+    char ping[] = "ping";
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+
+    rig = open_on_mock(&m);
+    TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
+
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0xDEADBEEF "
+                              "state=TRANSMITTING source=SW");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0x"
+                              SMARTSDR_MOCK_HANDLE
+                              " state=TRANSMITTING source=SW");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0x0 state=RECEIVE");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    /* Partial deltas between PTT_REQUESTED and handle-less TRANSMITTING must
+     * not wipe the foreign handle, and handle-only release (0x0) while state
+     * is still TRANSMITTING must not disable filtering. */
+    smartsdr_mock_push_status(&m,
+                              "interlock tx_client_handle=0xDEADBEEF "
+                              "state=PTT_REQUESTED source=SW");
+    smartsdr_mock_push_status(&m, "interlock tx_allowed=1");
+    smartsdr_mock_push_status(&m, "interlock state=TRANSMITTING");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    smartsdr_mock_push_status(&m, "interlock tx_client_handle=0x0");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_OFF);
+
+    smartsdr_mock_push_status(&m, "interlock state=RECEIVE");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    smartsdr_mock_push_status(&m, "interlock state=TRANSMITTING");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    TEST_CHECK(ptt == RIG_PTT_ON);
+
+    close_on_mock(rig, &m);
+}
+
+
+/* If a slice's foreign owner arrives during DAX setup, PTT must recheck
+ * ownership and refuse before sending xmit 1. */
+void test_ptt_refuses_when_foreign_owner_learned_during_dax_setup(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    /* Initial slice omits client_handle (owner unknown until status arrives). */
+    strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 "
+           "mode=DIGU tx=1 active=1");
+    rig = open_on_mock(&m);
+    smartsdr_mock_on_cmd_status(&m, "dax audio set 1 slice=0 tx=1",
+                                "slice 0 client_handle=0xDEADBEEF", 0, 0);
+    smartsdr_mock_forget(&m);
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == -RIG_ENAVAIL);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 1"));
+
+    close_on_mock(rig, &m);
+}
+
+
+/* A failed/timed-out DAX reroute to split must invalidate the previous simplex
+ * route so returning to simplex re-sends DAX routing. */
+void test_ptt_failed_dax_reroute_invalidates_prior_route(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    smartsdr_mock_reply(&m, "slice create", "1");
+
+    rig = open_on_mock(&m);
+    smartsdr_mock_forget(&m);
+
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_fail(&m, "dax audio set 2 slice=1 tx=1", "50000001");
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                  RIG_VFO_MAIN) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "dax audio set 1 slice=0 tx=1"));
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
 
     close_on_mock(rig, &m);
 }
@@ -877,6 +1084,11 @@ TEST_LIST =
     { "ptt_on_leaves_a_held_transmitter_alone", test_ptt_on_leaves_a_held_transmitter_alone },
     { "ptt_routes_dax_once_per_session", test_ptt_routes_dax_once_per_session },
     { "ptt_in_split_keys_the_split_slice",      test_ptt_in_split_keys_the_split_slice },
+    { "ptt_refuses_foreign_owned_slice_without_keying", test_ptt_refuses_foreign_owned_slice_without_keying },
+    { "ptt_reroutes_dax_when_switching_between_simplex_and_split", test_ptt_reroutes_dax_when_switching_between_simplex_and_split },
+    { "ptt_readback_filters_interlock_by_tx_client_handle", test_ptt_readback_filters_interlock_by_tx_client_handle },
+    { "ptt_refuses_when_foreign_owner_learned_during_dax_setup", test_ptt_refuses_when_foreign_owner_learned_during_dax_setup },
+    { "ptt_failed_dax_reroute_invalidates_prior_route", test_ptt_failed_dax_reroute_invalidates_prior_route },
     { "ptt_keys_the_configured_split_slice",    test_ptt_keys_the_configured_split_slice },
     { "ptt_reads_on_while_transmitting_in_split", test_ptt_reads_on_while_transmitting_in_split },
     { "ptt_on_binds_dax_with_slice",            test_ptt_on_binds_dax_with_slice },

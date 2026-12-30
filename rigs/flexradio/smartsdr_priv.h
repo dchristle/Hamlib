@@ -240,8 +240,10 @@ struct smartsdr_priv_data
     int rfgain_high;
     int rfgain_step;
     uint8_t rfgain_queried;
-    uint8_t dax_tx_routed;              /* this slice's DAX audio is routed to
-                                         * the transmitter this session */
+    int dax_tx_routed_slice;            /* slice whose DAX audio is routed to
+                                         * the transmitter this session, else -1 */
+    uint32_t interlock_tx_client_handle; /* tx_client_handle from interlock status */
+    uint8_t interlock_tx_client_handle_seen; /* 1 when interlock reported a handle */
     char tx_audio_source[8];            /* config: mic, acc, pc or dax */
 
     /* What the radio's clock is worth. A GPSDO makes its timestamps traceable

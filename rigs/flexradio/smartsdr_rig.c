@@ -340,6 +340,26 @@ int smartsdr_get_freq(RIG *rig, vfo_t vfo, freq_t *freq)
     RETURNFUNC(RIG_OK);
 }
 
+static int tx_prepare_recheck_locked(const struct smartsdr_priv_data *priv,
+                                     uint64_t generation, int tx_slice,
+                                     uint64_t tx_incarnation)
+{
+    if (priv->session_gen != generation)
+    {
+        return -RIG_EIO;
+    }
+
+    if (!smartsdr_main_slice_bound(priv)
+            || smartsdr_ptt_slice(priv) != tx_slice
+            || priv->slices[tx_slice].incarnation != tx_incarnation
+            || smartsdr_slice_owned_by_other(priv, tx_slice))
+    {
+        return -RIG_ENAVAIL;
+    }
+
+    return RIG_OK;
+}
+
 /* Puts in place what keying needs, so that keying itself is only xmit 1:
  * this slice's DAX audio routed to the transmitter, and the transmitter on
  * the slice this rig means. Each is skipped when already so. Moving the
@@ -350,11 +370,11 @@ int smartsdr_tx_prepare(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[64];
-    int slicenum;
     int tx_slice;
     int holds_tx;
     int routed;
     uint64_t generation;
+    uint64_t tx_incarnation;
     int retval;
 
     /* The transmit slice of a split this rig set up, otherwise its own
@@ -367,9 +387,7 @@ int smartsdr_tx_prepare(RIG *rig)
         smartsdr_state_unlock(priv);
         return -RIG_ENAVAIL;
     }
-    slicenum = priv->slicenum;
     generation = priv->session_gen;
-    routed = priv->dax_tx_routed;
     tx_slice = smartsdr_ptt_slice(priv);
 
     if (tx_slice < 0)
@@ -378,17 +396,39 @@ int smartsdr_tx_prepare(RIG *rig)
         return -RIG_ENAVAIL;
     }
 
+    /* In multiFLEX each GUI client keys its own station's TX slice when it
+     * sends xmit 1. Refuse rather than keying this client's login slice on
+     * another band/antenna when the target slice belongs to another station. */
+    if (smartsdr_slice_owned_by_other(priv, tx_slice))
+    {
+        uint32_t owner = priv->slices[tx_slice].client_handle;
+        uint32_t self = priv->client_handle;
+        smartsdr_state_unlock(priv);
+        rig_debug(RIG_DEBUG_ERR,
+                  "%s: refusing PTT on slice %c owned by station 0x%x "
+                  "(this client is 0x%x)\n",
+                  __func__, 'A' + tx_slice, (unsigned)owner, (unsigned)self);
+        return -RIG_ENAVAIL;
+    }
+
+    routed = (priv->dax_tx_routed_slice == tx_slice);
+    if (!routed)
+    {
+        /* A timed-out or failed reroute may still have taken effect on the
+         * radio, so invalidate the prior cached route before sending. */
+        priv->dax_tx_routed_slice = -1;
+    }
+    tx_incarnation = priv->slices[tx_slice].incarnation;
     holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);
     smartsdr_state_unlock(priv);
 
     /* slice= is not optional: the radio rejects the command outright unless
-     * it accompanies tx=, so both operands are needed to route this slice's
-     * DAX audio to the transmitter. DAX channels are 1-based, matching the
-     * channel the TX stream binds. The routing holds for the session. */
+     * it accompanies tx=, so both operands are needed to route the transmit
+     * slice's DAX audio to the transmitter. DAX channels are 1-based. */
     if (!routed)
     {
         SNPRINTF(cmd, sizeof(cmd), "dax audio set %d slice=%d tx=1",
-                 slicenum + 1, slicenum);
+                 tx_slice + 1, tx_slice);
         retval = smartsdr_transaction(rig, cmd);
 
         if (retval != RIG_OK)
@@ -397,12 +437,15 @@ int smartsdr_tx_prepare(RIG *rig)
         }
 
         smartsdr_state_lock(priv);
-        if (priv->session_gen != generation)
+        retval = tx_prepare_recheck_locked(priv, generation, tx_slice,
+                                           tx_incarnation);
+        if (retval != RIG_OK)
         {
             smartsdr_state_unlock(priv);
-            return -RIG_EIO;
+            return retval;
         }
-        priv->dax_tx_routed = 1;
+        priv->dax_tx_routed_slice = tx_slice;
+        holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);
         smartsdr_state_unlock(priv);
     }
 
@@ -413,6 +456,15 @@ int smartsdr_tx_prepare(RIG *rig)
         SNPRINTF(cmd, sizeof(cmd), "slice set %d tx=1", tx_slice);
         retval = smartsdr_transaction(rig, cmd);
 
+        if (retval != RIG_OK)
+        {
+            return retval;
+        }
+
+        smartsdr_state_lock(priv);
+        retval = tx_prepare_recheck_locked(priv, generation, tx_slice,
+                                           tx_incarnation);
+        smartsdr_state_unlock(priv);
         if (retval != RIG_OK)
         {
             return retval;
