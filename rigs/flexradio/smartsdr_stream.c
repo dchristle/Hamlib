@@ -1066,6 +1066,16 @@ static void smartsdr_stream_cleanup_radio_locked(RIG *rig,
         }
     }
 
+    if (!is_rx && priv->attached_tx_stream)
+    {
+        priv->attached_tx_stream = 0;
+
+        if (same_session)
+        {
+            smartsdr_restore_station_dax(rig);
+        }
+    }
+
     ss->vita_stream_id = 0U;
     ss->pan_id = 0U;
     ss->pan_created_by_us = 0;
@@ -1542,11 +1552,54 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
     /* For TX streams, enable metering in RX mode */
     if (!is_rx)
     {
+        int was_on = 0;
+
         smartsdr_command_or_warn(rig, "transmit set met_in_rx=1");
 
         if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
         {
             return -RIG_ENAVAIL;
+        }
+
+        if (priv->attached_handle != 0U)
+        {
+            int is_on, keyed;
+
+            smartsdr_state_lock(priv);
+            /* What is still to be put back is the operator's setting; the
+             * switch itself may be where an earlier stream left it. */
+            was_on = priv->restore_station_dax == SMARTSDR_DAX_KEEP
+                     ? priv->station_dax
+                     : priv->restore_station_dax == SMARTSDR_DAX_ON;
+            is_on = priv->station_dax
+                    || priv->restore_station_dax != SMARTSDR_DAX_KEEP;
+            /* Put back by smartsdr_restore_station_dax(). */
+            priv->restore_station_dax = was_on ? SMARTSDR_DAX_ON
+                                        : SMARTSDR_DAX_OFF;
+            priv->attached_tx_stream = 1;
+            smartsdr_state_unlock(priv);
+
+            snprintf(cmd, sizeof(cmd), "stream set 0x%x tx=1", ss->vita_stream_id);
+            retval = smartsdr_transaction(rig, cmd);
+
+            /* With DAX already the source, a radio that is keyed stays on the
+             * stream of the station's DAX program until DAX is selected
+             * afresh. */
+            smartsdr_state_lock(priv);
+            keyed = priv->attached_keyed
+                    || strcmp(priv->props[SMARTSDR_P_STATE].sval,
+                              "TRANSMITTING") == 0;
+            smartsdr_state_unlock(priv);
+
+            if (retval == RIG_OK && is_on && keyed)
+            {
+                retval = smartsdr_transaction(rig, "transmit set dax=0");
+            }
+
+            if (retval != RIG_OK)
+            {
+                return retval;
+            }
         }
 
         /* Creating the dax_tx stream only opens the pipe; the radio still
@@ -1561,8 +1614,17 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
             return retval;
         }
 
-        /* A configured DAX source belongs to the session, not this stream. */
-        priv->tx_dax_enabled = strcmp(priv->tx_audio_source, "DAX") != 0;
+        if (was_on)
+        {
+            smartsdr_state_lock(priv);
+            priv->restore_station_dax = SMARTSDR_DAX_KEEP;
+            smartsdr_state_unlock(priv);
+        }
+
+        /* A configured DAX source belongs to the session, not this stream,
+         * and an attached station's belongs to its operator. */
+        priv->tx_dax_enabled = priv->attached_handle == 0U
+                               && strcmp(priv->tx_audio_source, "DAX") != 0;
     }
 
     return RIG_OK;
@@ -2342,6 +2404,42 @@ static void smartsdr_absorb_meter_packet(struct smartsdr_priv_data *priv,
     smartsdr_state_unlock(priv);
 }
 
+
+
+/* Leaves the station's DAX switch as its operator had it. Called when the TX
+ * stream closes and when the radio is unkeyed. Switching it off waits for
+ * whichever comes last, as the radio would transmit the microphone; for the
+ * same reason switching it on does not wait. */
+void smartsdr_restore_station_dax(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    uint8_t dax;
+
+    smartsdr_state_lock(priv);
+    dax = priv->restore_station_dax;
+
+    if (dax == SMARTSDR_DAX_OFF
+            && (priv->attached_keyed || priv->attached_tx_stream))
+    {
+        dax = SMARTSDR_DAX_KEEP;
+    }
+
+    smartsdr_state_unlock(priv);
+
+    if (dax != SMARTSDR_DAX_KEEP
+            && smartsdr_transaction(rig, dax == SMARTSDR_DAX_ON
+                                    ? "transmit set dax=1"
+                                    : "transmit set dax=0") == RIG_OK)
+    {
+        smartsdr_state_lock(priv);
+        /* A stream opened meanwhile needs it done again when it closes. */
+        if (dax == SMARTSDR_DAX_ON || !priv->attached_tx_stream)
+        {
+            priv->restore_station_dax = SMARTSDR_DAX_KEEP;
+        }
+        smartsdr_state_unlock(priv);
+    }
+}
 
 
 /* The radio keeps the input selection and the DAX flag apart, so they can be

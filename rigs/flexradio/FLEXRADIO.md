@@ -31,9 +31,22 @@ rigctl -m 23013 -r 192.168.0.252:4992 -C slice=B # slice B
 ```
 
 Models **23005–23012** each bind to one slice (23005 = A through 23012 = H).
-They predate the `slice` setting and keep working unchanged, so existing
-configurations need no edits; 23013 is the one to use for anything new. A
-per-slice model behaves exactly as 23013 with the matching `slice` setting.
+They predate the `slice` setting. They need SmartSDR to be running and to have
+that slice open; `rig_open` fails otherwise.
+
+**Working for a running SmartSDR.** These models control the slices of the
+SmartSDR on the same computer, as another program of that station. Its operator
+and the application share the slices, the transmitter and the DAX switch. 23013
+does the same when a SmartSDR is running, and is a station of its own when none
+is connected to the radio. The slice has to be open in SmartSDR; none is created
+for you there.
+
+SmartSDR is recognized as being on this computer by its station name, which is
+the computer's name unless it was changed, or by the address of its audio
+stream. One on another computer, or a Maestro, is used when it is the only one
+connected and the DAX program runs on this computer, with TX on or receiving a
+slice. Otherwise the `station` setting has to name it. If SmartSDR is connected
+but none can be used, `rig_open` fails and the debug output says why.
 
 Model **23014** (`FlexRadio (Receive IQ)`) is for an application that needs an
 independent station-owned slice and panadapter for IQ reception. It never binds
@@ -41,8 +54,15 @@ to another client's slice or infers another client's panadapter: on open and
 reconnect it adopts the slice the radio gave this connection (if present) or
 creates a new slice, taking whichever letter the radio assigns.
 
-Slices are created and destroyed at runtime on the radio. If the slice is not
-there when you open, `slice_missing` decides what happens:
+`slice` and `split_slice` are the letters SmartSDR shows. The radio itself numbers
+the slices of all stations together, so with several stations a letter and a slice
+number need not agree. When working for a running SmartSDR, both slices have to be
+open there or `rig_open` fails, and `slice` cannot be changed while the rig is
+open.
+
+Slices are created and destroyed at runtime on the radio. When Hamlib is a
+station of its own and the slice is not there when you open, `slice_missing`
+decides what happens:
 
 - **`CREATE`** (default) — make one, and remove it again on close. The radio
   chooses the index of a new slice; it cannot be asked for a particular one.
@@ -88,6 +108,7 @@ connects.
 | Token | Type | Default | Meaning |
 |---|---|---|---|
 | `slice` | A–H | A | Which slice this rig controls, for model 23013. |
+| `station` | name | *(empty)* | Name of the SmartSDR station to work for. Empty chooses it automatically. See §1. |
 | `slice_missing` | CREATE/FAIL | CREATE | What to do when that slice is not on the radio. See §1. |
 | `spectrum` | 0/1 | 0 | Deliver panadapter FFT as Hamlib spectrum lines. See §8. |
 | `nat_traversal` | 0/1 | 0 | Ask the radio to learn the client's NAT-translated UDP address (`client udp_register`) instead of being told a local port (`client udpport`). Needed **only** when reaching the radio through manual port forwarding. Leave 0 on a LAN. |
@@ -193,8 +214,8 @@ aliases.**
 | `RIG_OP_CPY` | copy this slice's frequency to the transmit slice |
 | `RIG_OP_TOGGLE` | exchange the two slices' frequencies |
 
-When the generic SmartSDR model or a named slice uses another station's receiver,
-the slice assigned to Hamlib at login is independent. Both can report `tx=1` and
+When Hamlib is a station of its own and uses another station's receiver, the slice
+assigned to Hamlib at login is independent. Both can report `tx=1` and
 `active=1`. Main stays current until the application selects Sub. Use `split_slice`
 to name an existing split transmitter or enable split to create a separate slice.
 Reading an absent Sub VFO reports unavailable without creating a slice.
@@ -214,16 +235,25 @@ radio and may be in use by the operator or another client, so one made in the
 SmartSDR GUI is never deleted. After split is enabled, tuning and keying keep using the selected slice until
 it disappears or split is disabled.
 
+**When working for a running SmartSDR,** the split slice is made in its station.
+A split the operator already has there is not reused unless `split_slice` names
+it. Split off removes the slice Hamlib made and leaves `tx=1` where it is: the
+operator may have put it on another slice. Keying, or sending Morse, moves it when
+it has to. Transmitting from SmartSDR itself on the slice this rig transmits on
+reads as PTT on, and PTT off from the application ends that transmission too.
+DAX routing is left to SmartSDR.
+
 **PTT follows the split this rig set up.** Keying transmits on the slice
 `set_split_vfo` selected or created, or the one `split_slice` names. Otherwise it
 takes `tx=1` for this rig's own slice, so programs running on different
-slices (one per model A–H) each transmit on their own. Automatic selection uses the owner handle assigned to this Hamlib connection.
+slices (one per model A–H) each transmit on their own. Automatic selection, when Hamlib is a station of its own, uses
+the owner handle assigned to this connection.
 Choosing a receive slice owned by a different station does not grant control of
 that station’s TX slice: because `xmit 1` keys the sending GUI client's own
 transmit slice in multiFLEX, keying a slice owned by another station is refused
-rather than transmitting on Hamlib's login slice. Enabling split creates a
-transmit slice owned by this client, and DAX TX routing targets the resolved
-transmit slice.
+rather than transmitting on Hamlib's login slice. The slices of the SmartSDR this
+rig works for count as its own. A station of its own also routes DAX TX to the
+resolved transmit slice.
 Unkeying only sends `xmit 0`: it is never refused and never moves the
 transmitter. `get_ptt` reports transmitting when the radio transmits on this
 rig's resolved transmit slice and, when the interlock status names
@@ -483,8 +513,8 @@ split.
 ## 10. Troubleshooting
 
 **Commands appear to succeed but nothing changes.** Check the slice exists
-(`in_use=1`) and that the model matches the slice you mean. A model bound to a
-non-existent slice still opens.
+(`in_use=1`) and that the model matches the slice you mean. A named slice that is not
+there makes `rig_open` fail, unless it could be created (`slice_missing`, §1).
 
 **No audio from a stream that reports success.** Confirm `nat_traversal` is 0
 on a LAN. With it wrongly enabled the radio is never told the client's UDP
@@ -511,6 +541,13 @@ that stalls for seconds at a time:
 ```sh
 rigctl -m 23005 -r 192.168.0.252:4992 -C liveness_timeout=45000
 ```
+
+The radio unkeys a station that goes away, but a SmartSDR this rig worked for
+does not go away: it can stay keyed, and keeps the split slice. If the same process
+opens the rig again within two minutes of the loss, that unkeys the station if it
+still transmits on the slice this rig had keyed, and removes the split slice if it
+is still where this rig had tuned it. After a crash of the application nothing
+does; the operator has to unkey in SmartSDR.
 
 Loss sets `comm_status` to `RIG_COMM_STATUS_DISCONNECTED` with a reason of
 `LINK_TIMEOUT` or `SOCKET_ERROR`. Open streams are failed rather than left to

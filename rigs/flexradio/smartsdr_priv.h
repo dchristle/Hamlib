@@ -194,12 +194,28 @@ struct smartsdr_slice_info
     uint8_t mode_seen;
     uint32_t client_handle; /* station owning this slice, zero until reported */
     uint32_t pan_id;        /* panadapter the slice is on, zero until reported */
+    char letter;            /* A-H within the owning station, 0 until reported */
     uint64_t tx_order;      /* sequence of last TX selection, zero when deselected */
     double  freq_hz;
     rmode_t mode;
     int     filter_lo;
     int     filter_hi;
 };
+
+/* A station (SmartSDR or another GUI client) that is connected to the radio. */
+#define SMARTSDR_MAX_STATIONS 8
+struct smartsdr_station
+{
+    uint32_t handle;        /* zero when the entry is free */
+    char client_id[40];
+    char program[32];
+    char name[64];
+};
+
+/* The DAX switch of the attached station that is still to be put back. */
+#define SMARTSDR_DAX_KEEP 0
+#define SMARTSDR_DAX_OFF  1
+#define SMARTSDR_DAX_ON   2
 
 /* Room for a reply body. The radio's longest answers are slice and version
  * status lines, which fit well inside this; a reply that did not would be
@@ -219,6 +235,20 @@ struct smartsdr_priv_data
     HAMLIB_ATOMIC uint32_t slice_waterfall_id; /* display pan status waterfall= */
     HAMLIB_ATOMIC uint32_t pan_waterfall_bind_pan_id; /* awaiting waterfall */
     uint32_t client_handle;             /* From H<hex> connect banner (own TCP client handle) */
+    struct smartsdr_station stations[SMARTSDR_MAX_STATIONS];
+    uint32_t local_handles[SMARTSDR_MAX_STATIONS]; /* clients streaming to this computer */
+    uint32_t dax_handles[SMARTSDR_MAX_STATIONS]; /* clients with DAX audio here */
+    uint32_t attached_handle;           /* station this rig works for, 0 = its own */
+    uint8_t was_attached;               /* a reconnect must find a station again */
+    uint8_t attached_keyed;             /* keyed a station that outlives this client */
+    uint8_t station_dax;                /* DAX is the transmit source, as reported */
+    uint8_t restore_station_dax;        /* what to put back, SMARTSDR_DAX_* */
+    uint8_t attached_tx_stream;         /* our TX audio stream is open there */
+    char wanted_letter;                 /* own slice's letter at the attached station */
+    int64_t session_lost_ms;            /* when the session was lost */
+    int64_t left_behind_ms;             /* when what this open undoes was left, or 0 */
+    uint8_t tx_status_seen;             /* interlock state reported since connecting */
+    char station[64];                   /* config: station to work for, empty = choose */
     uint8_t nat_traversal;              /* Radio must learn a NAT-translated UDP address */
     /* Values tracked from radio status, indexed by SMARTSDR_P_*. */
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
@@ -250,7 +280,7 @@ struct smartsdr_priv_data
      * to UTC; a TCXO makes them stable but leaves the epoch arbitrary. */
     uint8_t gpsdo_present;
     uint8_t tcxo_present;
-    int split_slice_override;           /* config: use this slice, -1 = tx=1 slice */
+    int split_slice_override;           /* config: letter, 0 = A, -1 = tx=1 slice */
     char info[160];                     /* model, serial and firmware, for get_info */
     double pan_center_hz;               /* DAX-IQ is referenced to this, not the slice */
     uint32_t iq_pan_id;                 /* pan the open IQ RX stream binds to, 0 = none */
@@ -377,6 +407,7 @@ struct smartsdr_priv_data
 #define TOK_LIVENESS_TIMEOUT TOKEN_BACKEND(9)
 #define TOK_VITA_PORT        TOKEN_BACKEND(10)
 #define TOK_IQ_CENTER        TOKEN_BACKEND(11)
+#define TOK_STATION          TOKEN_BACKEND(12)
 
 /* Radio UDP port carrying VITA-49 IQ/audio (same as Flex GUI clients), and
  * the default for the vita_port token. */

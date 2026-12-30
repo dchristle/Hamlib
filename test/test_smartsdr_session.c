@@ -102,6 +102,12 @@ static void test_transverter_receive_ranges(void)
 
         smartsdr_mock_start(&m);
         TEST_ASSERT(m.started);
+        if (models[i] == RIG_MODEL_SMARTSDR_A)
+        {
+            smartsdr_mock_station(&m, "0x1C78FD60", "HERE", "127.0.0.1");
+            strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=14.074000 "
+                   "client_handle=0x1C78FD60 index_letter=A mode=USB tx=1");
+        }
         rig = rig_on_mock(&m, models[i]);
         TEST_ASSERT(rig_open(rig) == RIG_OK);
         TEST_CASE(rig->caps->model_name);
@@ -140,7 +146,7 @@ static void test_transverter_tuning(void)
 
     smartsdr_mock_start(&m);
     TEST_ASSERT(m.started);
-    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_A);
+    rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
     for (i = 0; i < sizeof(tunes) / sizeof(tunes[0]); ++i)
     {

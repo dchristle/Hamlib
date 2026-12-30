@@ -34,6 +34,7 @@
 #include "hamlib/rig_state.h"
 #include "smartsdr_priv.h"
 #include "smartsdr_props.h"
+#include "smartsdr_slice.h"
 #include "smartsdr_session.h"
 
 
@@ -201,6 +202,14 @@ static const struct
 };
 
 
+/* Whether slicenum is not, or no longer, the slice this rig works with. */
+static int slice_not_ours(const struct smartsdr_priv_data *priv)
+{
+    return (priv->own_slice && !priv->own_slice_bound)
+           || (priv->attached_handle != 0U && !smartsdr_main_slice_bound(priv));
+}
+
+
 static struct smartsdr_prop_value *slice_prop(struct smartsdr_priv_data *priv,
                                              int slice, int idx)
 {
@@ -220,7 +229,7 @@ static struct smartsdr_prop_value *slice_prop(struct smartsdr_priv_data *priv,
     case SMARTSDR_P_TXANT:       return &priv->slices[slice].txant;
     case SMARTSDR_P_TX_ANT_LIST: return &priv->slices[slice].tx_ant_list;
     default:
-        if (priv->own_slice && !priv->own_slice_bound)
+        if (slice_not_ours(priv))
         {
             return NULL;
         }
@@ -472,7 +481,7 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
     smartsdr_state_lock(priv);
     if (idx >= 0 && idx < SMARTSDR_PROP_COUNT
             && smartsdr_props[idx].object == SMARTSDR_OBJ_SLICE
-            && priv->own_slice && !priv->own_slice_bound)
+            && slice_not_ours(priv))
     {
         smartsdr_state_unlock(priv);
         return -RIG_ENAVAIL;

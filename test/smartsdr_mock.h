@@ -173,6 +173,11 @@ void smartsdr_mock_push_status(struct smartsdr_mock *m, const char *line);
 void smartsdr_mock_on_cmd_status(struct smartsdr_mock *m, const char *prefix,
                                  const char *line, int after_reply,
                                  int min_hit);
+
+/* A SmartSDR of the given name connected from the computer with this address.
+ * Reported when the client subscribes to the clients. */
+void smartsdr_mock_station(struct smartsdr_mock *m, const char *handle,
+                           const char *name, const char *ip);
 void smartsdr_mock_clear_cmd_status(struct smartsdr_mock *m);
 
 /* Override the H<handle> banner handed to future connections. */

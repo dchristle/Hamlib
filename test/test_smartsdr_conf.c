@@ -46,6 +46,7 @@ static const char *const smartsdr_tokens[] =
     "split_slice",
     "status_timeout",
     "slice",
+    "station",
     "spectrum",
     "slice_missing",
     "tx_audio_source",
@@ -733,6 +734,7 @@ void test_settings_do_not_disturb_each_other(void)
         "G",        /* split_slice     */
         "1500",     /* status_timeout  */
         "C",        /* slice           */
+        "SHACK",    /* station         */
         "1",        /* spectrum        */
         "FAIL",     /* slice_missing   */
         "ACC",      /* tx_audio_source */

@@ -145,8 +145,7 @@ static const struct rig_stream_caps smartsdr_stream_caps[] =
 };
 
 /* The radio's slice is chosen with the slice= setting, which defaults to A.
- * The per-slice models below name one slice each, which is the other way to
- * reach the same thing and what an existing configuration is likely to use. */
+ * The per-slice models below name one slice each, and need a running SmartSDR. */
 struct rig_caps smartsdr_rig_caps =
 {
     RIG_MODEL(RIG_MODEL_SMARTSDR),
@@ -355,6 +354,23 @@ static int smartsdr_open_session(RIG *rig)
     priv->dax_tx_routed_slice = -1;
     priv->interlock_tx_client_handle = 0U;
     priv->interlock_tx_client_handle_seen = 0;
+    priv->tx_status_seen = 0;
+    priv->was_attached = 0;
+    priv->attached_keyed = 0;
+    priv->left_behind_ms = 0;
+    priv->attached_tx_stream = 0;
+    priv->restore_station_dax = SMARTSDR_DAX_KEEP;
+
+    if (!priv->own_slice)
+    {
+        /* An earlier session may have found the slice under another number. */
+        if (priv->wanted_letter == '\0')
+        {
+            priv->wanted_letter = (char)('A' + priv->slicenum);
+        }
+
+        priv->slicenum = priv->wanted_letter - 'A';
+    }
 
     rp->timeout = (saved_timeout > 8000) ? saved_timeout : 8000;
 
@@ -447,6 +463,7 @@ static int smartsdr_open_session(RIG *rig)
 
 int smartsdr_open(RIG *rig)
 {
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     int retval;
 
     ENTERFUNC;
@@ -469,6 +486,13 @@ int smartsdr_open(RIG *rig)
         smartsdr_spectrum_stop(rig);
         smartsdr_meters_stop(rig);
         smartsdr_release_opened_slice(rig);
+
+        /* What this open was to undo, and did not get to. */
+        if (priv->left_behind_ms != 0)
+        {
+            smartsdr_note_left_behind(rig, priv->left_behind_ms);
+        }
+
         smartsdr_control_stop(rig);
     }
 
@@ -477,7 +501,18 @@ int smartsdr_open(RIG *rig)
 
 int smartsdr_close(RIG *rig)
 {
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+
     ENTERFUNC;
+
+    /* The radio unkeys a station that leaves, but not one that stays. */
+    if (priv->attached_keyed && smartsdr_transaction(rig, "xmit 0") == RIG_OK)
+    {
+        smartsdr_state_lock(priv);
+        priv->attached_keyed = 0;
+        smartsdr_state_unlock(priv);
+        smartsdr_restore_station_dax(rig);
+    }
 
     /* Stop reconnecting first: closing is deliberate, and the thread would
      * otherwise race to rebuild what is being dismantled. */
@@ -489,6 +524,10 @@ int smartsdr_close(RIG *rig)
 
     /* A slice created because the configured one was absent goes with us. */
     smartsdr_release_opened_slice(rig);
+
+    /* What a lost connection kept us from undoing is left to the next one. */
+    smartsdr_note_left_behind(rig, priv->session_lost ? priv->session_lost_ms
+                              : smartsdr_now_ms());
 
     smartsdr_session_stop_threads(rig);
 

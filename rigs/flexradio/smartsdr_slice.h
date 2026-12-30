@@ -37,6 +37,10 @@ extern void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv,
 extern int smartsdr_tx_slice(const struct smartsdr_priv_data *priv);
 
 /* Slice lookups are snapshots taken under the state lock. */
+/* Number of the attached station's slice with this letter, or -1. Slice letters
+ * are counted per station, slice numbers per radio. */
+extern int smartsdr_station_slice(const struct smartsdr_priv_data *priv,
+                                  char letter);
 extern int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv);
 extern int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv);
 extern int smartsdr_effective_tx_slice(const struct smartsdr_priv_data *priv);
@@ -55,6 +59,7 @@ extern int smartsdr_slice_ptt(const struct smartsdr_priv_data *priv);
  * the state lock. */
 extern int smartsdr_slice_holds_tx(const struct smartsdr_priv_data *priv,
                                    int slice);
+extern uint32_t smartsdr_station_handle(const struct smartsdr_priv_data *priv);
 extern int smartsdr_slice_owned_by_other(const struct smartsdr_priv_data *priv,
                                          int slice);
 
@@ -79,6 +84,10 @@ extern int smartsdr_ensure_slice(RIG *rig);
 
 /* Remove a slice created because the configured one was absent. */
 extern void smartsdr_release_opened_slice(RIG *rig);
+
+/* Remember that the attached station is still keyed, or still has our split
+ * slice, for the connection that comes next. */
+extern void smartsdr_note_left_behind(RIG *rig, int64_t when_ms);
 
 /* Split, expressed through whichever slice carries tx=1. */
 extern int smartsdr_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split,

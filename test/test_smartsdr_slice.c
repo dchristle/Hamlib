@@ -38,6 +38,7 @@
 #include "smartsdr_mock.h"
 #include "smartsdr_priv.h"
 #include "smartsdr_props.h"
+#include "smartsdr_rig.h"
 #include "smartsdr_session.h"
 #include "smartsdr_slice.h"
 
@@ -592,7 +593,7 @@ static void check_main(RIG *rig, split_t expected, freq_t freq)
 static void test_login_slice_is_not_a_second_vfo(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
 
     check_main(rig, RIG_SPLIT_OFF, 10368200000.0);
     TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TOGGLE) == -RIG_ENAVAIL);
@@ -637,7 +638,7 @@ static void test_sub_frequency_never_aliases_main(void)
 static void test_invalid_sub_mode_does_not_create_split(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
 
     smartsdr_mock_reply(&m, "slice create", "2");
     TEST_CHECK(rig_set_mode(rig, RIG_VFO_SUB, RIG_MODE_WFM,
@@ -782,7 +783,7 @@ static void test_split_beside_another_station(void)
 static void test_foreign_main_loss_during_split_create_cleans_up(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
     split_t split = RIG_SPLIT_ON;
     vfo_t tx_vfo = RIG_VFO_SUB;
 
@@ -811,7 +812,7 @@ static void test_main_foreign_owner_learned_during_split_create(void)
     TEST_ASSERT(m.started);
     strcpy(m.slice_status, "slice 0 in_use=1 RF_frequency=10368.200000 "
            "mode=DIGU tx=1 active=1 txant=XVTA");
-    rig = open_model_on_mock(&m, RIG_MODEL_SMARTSDR_A);
+    rig = open_model_on_mock(&m, RIG_MODEL_SMARTSDR);
     TEST_ASSERT(rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0) == RIG_OK);
     smartsdr_mock_reply(&m, "slice create", "2");
     smartsdr_mock_on_cmd_status(&m, "slice create",
@@ -833,7 +834,7 @@ static void test_main_foreign_owner_learned_during_split_create(void)
 static void test_failed_foreign_split_teardown_preserves_routing(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
 
     smartsdr_mock_reply(&m, "slice create", "2");
     TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
@@ -859,7 +860,7 @@ static void test_failed_foreign_split_teardown_preserves_routing(void)
 static void test_configured_split_beside_another_station(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
     vfo_t vfo;
 
     TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
@@ -888,7 +889,7 @@ static void test_configured_split_beside_another_station(void)
 static void test_main_slice_loss_discards_split(void)
 {
     struct smartsdr_mock m;
-    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR_A);
+    RIG *rig = open_with_login_slice(&m, RIG_MODEL_SMARTSDR);
     freq_t freq;
     char ping[] = "ping";
 
@@ -1262,8 +1263,772 @@ static void test_receive_iq_simplex_and_rig_split_with_foreign_slice(void)
 }
 
 
+/* ================================================================== */
+/* Working for the station of a SmartSDR                               */
+/* ================================================================== */
+
+#define STATION       "0x1C78FD60"
+#define OTHER_STATION "0x2B000001"
+#define STATION_A     "slice 0 in_use=1 RF_frequency=14.074000 client_handle=" \
+                      STATION " index_letter=A mode=DIGU txant=ANT1 active=1 "
+#define STATION_C     "slice 5 in_use=1 RF_frequency=14.075000 client_handle=" \
+                      STATION " index_letter=C mode=DIGU txant=ANT1 "
+#define ON_THE_AIR    "interlock state=TRANSMITTING tx_client_handle="
+
+static RIG *rig_for_model(struct smartsdr_mock *m, rig_model_t model,
+                          const char *station)
+{
+    RIG *rig = rig_init(model);
+    char path[64];
+
+    TEST_ASSERT(rig != NULL);
+    smartsdr_mock_pathname(m, path, sizeof(path));
+    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), path);
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout"), MOCK_TIMEOUT_MS);
+    rig_set_conf(rig, rig_token_lookup(rig, "retry"), "0");
+    rig_set_conf(rig, rig_token_lookup(rig, "timeout_retry"), "0");
+    rig_set_conf(rig, rig_token_lookup(rig, "liveness_timeout"),
+                 MOCK_LIVENESS_MS);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "station"), station)
+                == RIG_OK);
+    return rig;
+}
+
+
+static RIG *rig_for_station(struct smartsdr_mock *m, const char *station)
+{
+    return rig_for_model(m, RIG_MODEL_SMARTSDR_A, station);
+}
+
+
+/* The radio as a connection finds it: slice A, and what else is given. */
+static void set_station(struct smartsdr_mock *m, const char *slice_a,
+                        const char *slice_c, const char *interlock)
+{
+    smartsdr_mock_clear_cmd_status(m);
+    smartsdr_mock_station(m, STATION, "HERE", "127.0.0.1");
+    strcpy(m->slice_status, slice_a);
+    if (slice_c)
+    {
+        smartsdr_mock_on_cmd_status(m, "sub slice all", slice_c, 0, 0);
+    }
+    if (interlock)
+    {
+        smartsdr_mock_on_cmd_status(m, "sub slice all", interlock, 0, 0);
+    }
+}
+
+
+static RIG *open_attached(struct smartsdr_mock *m)
+{
+    RIG *rig = rig_for_station(m, "");
+
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(priv_of(rig)->attached_handle != 0U);
+    return rig;
+}
+
+
+static void start_station(struct smartsdr_mock *m)
+{
+    smartsdr_mock_start(m);
+    TEST_ASSERT(m->started);
+    set_station(m, STATION_A "tx=1", NULL, NULL);
+    smartsdr_mock_reply(m, "slice create", "5");
+    smartsdr_mock_reply(m, "stream create", "0x84000001");
+}
+
+
+static void test_station_choice(void)
+{
+    static char host[256];
+    static const struct
+    {
+        const char *name, *ip, *other_ip, *setting, *bound, *station, *program,
+                   *program2;
+    } cases[] =
+    {
+        { "alone, here",            "127.0.0.1", NULL,        "",      STATION },
+        { "alone, elsewhere",       "192.0.2.1", NULL,        "",      NULL },
+        { "alone, named",           "192.0.2.1", NULL,        "first", STATION },
+        { "alone, another named",   "127.0.0.1", NULL,        "THIRD", NULL },
+        { "two, second here",       "192.0.2.1", "127.0.0.1", "",      OTHER_STATION },
+        { "two, first named",       "192.0.2.1", "127.0.0.1", "FIRST", STATION },
+        { "two, neither here",      "192.0.2.1", "192.0.2.2", "",      NULL },
+        { "two, both here",         "127.0.0.1", "127.0.0.1", "",      NULL },
+        { "here by name",           "192.0.2.1", NULL,        "",      STATION, host },
+        { "accented name",          "192.0.2.1", NULL,        "B\xC3\x9CRO", STATION, "B\xC3\x9CRO" },
+        { "part of a name",         "192.0.2.1", NULL,        "B",     NULL, "B\xC3\x9CRO" },
+        { "elsewhere, DAX here", "192.0.2.1", NULL, "", STATION, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "elsewhere, DAX there", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00001 ip=192.0.2.1" },
+        { "elsewhere, DAX unused", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=   client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "elsewhere, DAX TX here", "192.0.2.1", NULL, "", STATION, NULL,
+          "stream 0x84000001 type=dax_tx client_handle=0x0DA00001 tx=1 ip=127.0.0.1" },
+        { "elsewhere, DAX TX here, not active", "192.0.2.1", NULL, "", STATION, NULL,
+          "stream 0x84000001 type=dax_tx client_handle=0x0DA00001 tx=0 ip=127.0.0.1" },
+        { "elsewhere, DAX IQ here", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x20000000 type=dax_iq daxiq_channel=1 client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "elsewhere, TX of another Hamlib, then DAX", "192.0.2.1", NULL, "", STATION, NULL,
+          "stream 0x84000001 type=dax_tx client_handle=0x0DA00002 tx=1 ip=127.0.0.1",
+          "stream 0x84000002 type=dax_tx client_handle=0x0DA00001 tx=0 ip=127.0.0.1" },
+        { "elsewhere, DAX TX there", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x84000001 type=dax_tx client_handle=0x0DA00001 tx=1 ip=192.0.2.1" },
+        { "elsewhere, TX of another Hamlib", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x84000001 type=dax_tx client_handle=0x0DA00002 tx=1 ip=127.0.0.1" },
+        { "elsewhere, DAX here, another named", "192.0.2.1", NULL, "THIRD", NULL, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "two, neither here, DAX here", "192.0.2.1", "192.0.2.2", "", NULL, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "two, second here, DAX here", "192.0.2.1", "127.0.0.1", "", OTHER_STATION, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00001 ip=127.0.0.1" },
+        { "elsewhere, own slice of another Hamlib", "192.0.2.1", NULL, "", NULL, NULL,
+          "stream 0x0400000A type=dax_rx dax_channel=1 slice=A client_handle=0x0DA00002 ip=127.0.0.1" },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct smartsdr_mock m;
+        RIG *rig;
+        char bind[64];
+
+        TEST_CASE(cases[i].name);
+        smartsdr_mock_start(&m);
+        TEST_ASSERT(m.started);
+        TEST_ASSERT(gethostname(host, sizeof(host) - 1) == 0);
+        host[strcspn(host, ".")] = '\0';    /* SmartSDR's name has no domain */
+        smartsdr_mock_station(&m, STATION, cases[i].station ? cases[i].station
+                              : "FIRST", cases[i].ip);
+        if (cases[i].program)
+        {
+            smartsdr_mock_on_cmd_status(&m, "sub audio all", cases[i].program, 0, 0);
+            smartsdr_mock_on_cmd_status(&m, "sub client all",
+                                        "client 0x0DA00002 connected client_id=ID-H "
+                                        "program=Hamlib station=Hamlib", 0, 0);
+        }
+        if (cases[i].program2)
+        {
+            smartsdr_mock_on_cmd_status(&m, "sub audio all", cases[i].program2, 0, 0);
+        }
+        strcpy(m.slice_status, STATION_A "tx=1");
+        if (cases[i].other_ip)
+        {
+            smartsdr_mock_station(&m, OTHER_STATION, "SECOND", cases[i].other_ip);
+            smartsdr_mock_on_cmd_status(&m, "sub slice all",
+                                        "slice 2 in_use=1 RF_frequency=7.074000 "
+                                        "client_handle=" OTHER_STATION
+                                        " index_letter=A mode=DIGU tx=1", 0, 0);
+        }
+        rig = rig_for_station(&m, cases[i].setting);
+
+        if (cases[i].bound)
+        {
+            snprintf(bind, sizeof(bind), "client bind client_id=ID-%s", cases[i].bound);
+            TEST_CHECK(rig_open(rig) == RIG_OK);
+            TEST_CHECK(smartsdr_mock_saw(&m, bind));
+            TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7076000) == RIG_OK);
+            TEST_CHECK(smartsdr_mock_saw(&m, strcmp(cases[i].bound, STATION) == 0
+                                         ? "slice tune 0" : "slice tune 2"));
+            rig_close(rig);
+        }
+        else
+        {
+            TEST_CHECK(rig_open(rig) != RIG_OK);
+            TEST_CHECK(!smartsdr_mock_saw(&m, "client bind"));
+        }
+        TEST_CHECK(!smartsdr_mock_saw(&m, "client gui"));
+        rig_cleanup(rig);
+        smartsdr_mock_stop(&m);
+    }
+}
+
+
+/* DAX has to be there each time the rig opens, and the station has to have said
+ * which program it is. */
+static void test_station_elsewhere_reopened(void)
+{
+    static const char dax[] = "stream 0x84000001 type=dax_tx "
+                              "client_handle=0x0DA00001 tx=1 ip=127.0.0.1";
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    strcpy(m.slice_status, STATION_A "tx=1");
+    smartsdr_mock_station(&m, STATION, "FIRST", "192.0.2.1");
+    smartsdr_mock_on_cmd_status(&m, "sub audio all", dax, 0, 0);
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    rig_close(rig);
+
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_station(&m, STATION, "FIRST", "192.0.2.1");
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    TEST_MSG("DAX of an earlier connection was still counted");
+    rig_cleanup(rig);
+
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_on_cmd_status(&m, "sub client all", "client " STATION
+                                " connected local_ptt=0 client_id=ID-" STATION, 0, 0);
+    smartsdr_mock_on_cmd_status(&m, "sub audio all", dax, 0, 0);
+    rig = rig_for_station(&m, "");
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    TEST_MSG("joined a client that had not named its program");
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+/* The operator may have put the transmitter on another slice meanwhile. */
+static void test_attached_split_off_leaves_the_transmitter(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    split_t split;
+    vfo_t tx;
+
+    start_station(&m);
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_OFF,
+                                 RIG_VFO_MAIN) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 5"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "tx=1"));
+    TEST_CHECK(rig_get_split_vfo(rig, RIG_VFO_CURR, &split, &tx) == RIG_OK);
+    TEST_CHECK(split == RIG_SPLIT_OFF);
+    close_on_mock(rig, &m);
+}
+
+
+static void test_attached_refused_ptt(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    rig = open_attached(&m);
+    smartsdr_mock_fail(&m, "xmit 1", "50000043");
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 1"));
+    rig_close(rig);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_MSG("closing unkeyed a station this rig had not keyed");
+    rig_cleanup(rig);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    smartsdr_mock_fail(&m, "xmit 0", "50000043");
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) != RIG_OK);
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    rig_close(rig);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_MSG("the station was left keyed");
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+static void lose_connection(struct smartsdr_mock *m, RIG *rig, int seconds_ago)
+{
+    int waited;
+
+    smartsdr_mock_disconnect(m);
+    for (waited = 0; waited < 5000 && !priv_of(rig)->session_lost; waited += 10)
+    {
+        usleep(10000);
+    }
+    TEST_ASSERT(priv_of(rig)->session_lost);
+    priv_of(rig)->session_lost_ms -= seconds_ago * 1000;
+    rig_close(rig);
+    rig_cleanup(rig);
+}
+
+
+/* The real radio may say who transmits after the last answer of the login. */
+static void *tell_late(void *arg)
+{
+    struct smartsdr_mock *m = arg;
+
+    smartsdr_mock_wait_for(m, "version", 1, 5000);
+    usleep(200 * 1000);
+    smartsdr_mock_push_status(m, ON_THE_AIR STATION);
+    return NULL;
+}
+
+
+static int not_told;
+
+static int count_not_told(enum rig_debug_level_e level, rig_ptr_t arg,
+                          const char *format, va_list ap)
+{
+    (void)level;
+    (void)arg;
+    (void)ap;
+    not_told += strstr(format, "does not say whether") != NULL;
+    return RIG_OK;
+}
+
+
+static void test_station_left_keyed(void)
+{
+    static const struct
+    {
+        const char *name, *slice_a, *interlock;
+        int unkeyed, late, seconds_ago;
+    } cases[] =
+    {
+        { "still on the air",   STATION_A "tx=1", ON_THE_AIR STATION, 1 },
+        { "told late",          STATION_A "tx=1", ON_THE_AIR STATION, 1, 1 },
+        { "lost long ago",      STATION_A "tx=1", ON_THE_AIR STATION, 0, 0, 180 },
+        { "no transmitter named", STATION_A "tx=1", "interlock state=TRANSMITTING", 0 },
+        { "receiving again",    STATION_A "tx=1", "interlock tx_client_handle=" STATION " state=READY", 0 },
+        { "another station",    STATION_A "tx=1", ON_THE_AIR OTHER_STATION, 0 },
+        { "on another slice",   STATION_A "tx=0", ON_THE_AIR STATION, 0 },
+    };
+    struct smartsdr_mock m;
+    pthread_t teller;
+    RIG *rig;
+    size_t i;
+
+    start_station(&m);
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        TEST_CASE(cases[i].name);
+        set_station(&m, STATION_A "tx=1", NULL, NULL);
+        rig = open_attached(&m);
+        TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+        lose_connection(&m, rig, cases[i].seconds_ago);
+
+        set_station(&m, cases[i].slice_a, NULL,
+                    cases[i].late ? NULL : cases[i].interlock);
+        smartsdr_mock_forget(&m);
+        if (cases[i].late)
+        {
+            TEST_ASSERT(pthread_create(&teller, NULL, tell_late, &m) == 0);
+        }
+        not_told = 0;
+        rig_set_debug_callback(count_not_told, NULL);
+        rig = open_attached(&m);
+        TEST_CHECK(not_told == 0);
+        TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0") == cases[i].unkeyed);
+        if (cases[i].late)
+        {
+            pthread_join(teller, NULL);
+        }
+        rig_close(rig);
+        rig_set_debug_callback(NULL, NULL);
+        rig_cleanup(rig);
+
+        /* Once only: from here on the operator may be the one transmitting. */
+        smartsdr_mock_forget(&m);
+        rig = open_attached(&m);
+        TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    smartsdr_mock_stop(&m);
+}
+
+
+static void test_split_slice_left_behind(void)
+{
+    static const struct
+    {
+        const char *name, *slice_c;
+        int removed;
+    } cases[] =
+    {
+        { "as it was",  STATION_C "tx=1", 1 },
+        { "retuned",    "slice 5 in_use=1 RF_frequency=7.040000 client_handle="
+                        STATION " index_letter=C mode=CW tx=1", 0 },
+        { "another station's",
+                        "slice 5 in_use=1 RF_frequency=14.075000 client_handle="
+                        OTHER_STATION " index_letter=C mode=DIGU tx=1", 0 },
+    };
+    struct smartsdr_mock m;
+    RIG *rig;
+    size_t i;
+
+    start_station(&m);
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        TEST_CASE(cases[i].name);
+        set_station(&m, STATION_A "tx=1", NULL, NULL);
+        smartsdr_mock_on_cmd_status(&m, "slice create", STATION_C "tx=0", 0, 0);
+        rig = open_attached(&m);
+        TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                      RIG_VFO_SUB) == RIG_OK);
+        TEST_ASSERT(rig_set_split_freq(rig, RIG_VFO_CURR, 14075000) == RIG_OK);
+        lose_connection(&m, rig, 0);
+
+        set_station(&m, STATION_A "tx=0", cases[i].slice_c, NULL);
+        smartsdr_mock_forget(&m);
+        rig = open_attached(&m);
+        TEST_CHECK(smartsdr_mock_saw(&m, "slice remove 5") == cases[i].removed);
+        rig_close(rig);
+        rig_cleanup(rig);
+    }
+
+    smartsdr_mock_stop(&m);
+}
+
+
+/* The same connection coming back by itself. */
+static void test_station_left_keyed_after_automatic_reconnect(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = NULL;
+
+    start_station(&m);
+    rig = rig_for_station(&m, "");
+    rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    set_station(&m, STATION_A "tx=1", NULL, ON_THE_AIR STATION);
+    smartsdr_mock_forget(&m);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "xmit 0", 1, 8000) == 1);
+    close_on_mock(rig, &m);
+}
+
+
+static rig_stream_t *open_tx_stream(RIG *rig, int expected)
+{
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    rig_stream_t *tx = NULL;
+
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_F32;
+    cfg->sample_rate = 24000;
+    cfg->channels = 2;
+    TEST_CHECK((rig_stream_open(rig, cfg, &tx) == RIG_OK) == expected);
+    rig_stream_config_free(cfg);
+    return tx;
+}
+
+
+static void test_attached_audio_source(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    char ping[] = "ping";
+
+    /* The operator's DAX is on and nobody transmits: nothing to switch off. */
+    start_station(&m);
+    smartsdr_mock_on_cmd_status(&m, "sub slice all", "transmit dax=1", 0, 0);
+    rig = open_attached(&m);
+    smartsdr_mock_forget(&m);
+    tx = open_tx_stream(rig, 1);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "stream set", "transmit set dax=1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    rig_stream_close(rig, tx);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    /* Keyed, the switch has to go off and on for the radio to follow. */
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    tx = open_tx_stream(rig, 1);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "transmit set dax=0", "transmit set dax=1"));
+    rig_stream_close(rig, tx);
+
+    /* If it does not go on again, the microphone is on the air: keep trying. */
+    smartsdr_mock_fail(&m, "transmit set dax=1", "50000001");
+    smartsdr_mock_forget(&m);
+    (void)open_tx_stream(rig, 0);
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=1") == 2);
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=1") == 1);
+    rig_close(rig);
+    rig_cleanup(rig);
+
+    /* The operator's DAX is off: off again, but not before the unkeying. */
+    set_station(&m, STATION_A "tx=1", NULL, "transmit dax=0");
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    tx = open_tx_stream(rig, 1);
+    rig_stream_close(rig, tx);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    /* Another stream in the same transmission finds DAX on, by our doing. */
+    smartsdr_mock_push_status(&m, "transmit dax=1");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_ASSERT(priv_of(rig)->station_dax);
+    tx = open_tx_stream(rig, 1);
+    rig_stream_close(rig, tx);
+    smartsdr_mock_forget(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "xmit 0", "transmit set dax=0"));
+
+    /* Unkeyed with the stream still open, it is needed for the next over. */
+    smartsdr_mock_push_status(&m, "transmit dax=0");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_ASSERT(!priv_of(rig)->station_dax);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    tx = open_tx_stream(rig, 1);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    rig_stream_close(rig, tx);
+    TEST_CHECK(smartsdr_mock_saw(&m, "transmit set dax=0"));
+    close_on_mock(rig, &m);
+}
+
+
+/* Which models need a SmartSDR, and what each does with one. */
+static void test_models_and_smartsdr(void)
+{
+    static const struct
+    {
+        const char *name;
+        rig_model_t model;
+        const char *ip, *slice;
+        int opens, bound;
+    } cases[] =
+    {
+        { "slice A, no SmartSDR",      RIG_MODEL_SMARTSDR_A, NULL,        "A", 0, 0 },
+        { "slice B is not open",       RIG_MODEL_SMARTSDR_B, "127.0.0.1", "B", 0, 1 },
+        { "general, no SmartSDR",      RIG_MODEL_SMARTSDR,   NULL,        "A", 1, 0 },
+        { "general, here",             RIG_MODEL_SMARTSDR,   "127.0.0.1", "A", 1, 1 },
+        { "general, slice not open",   RIG_MODEL_SMARTSDR,   "127.0.0.1", "B", 0, 1 },
+        { "general, elsewhere",        RIG_MODEL_SMARTSDR,   "192.0.2.1", "A", 0, 0 },
+        { "Receive IQ, here",          RIG_MODEL_SMARTSDR_IQ, "127.0.0.1", "A", 1, 0 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct smartsdr_mock m;
+        RIG *rig;
+
+        TEST_CASE(cases[i].name);
+        smartsdr_mock_start(&m);
+        TEST_ASSERT(m.started);
+        strcpy(m.slice_status, STATION_A "tx=1");
+        smartsdr_mock_reply(&m, "slice create", "5");
+        if (cases[i].ip)
+        {
+            smartsdr_mock_station(&m, STATION, "HERE", cases[i].ip);
+        }
+        rig = rig_for_model(&m, cases[i].model, "");
+        TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "slice"),
+                                 cases[i].slice) == RIG_OK);
+        TEST_CHECK((rig_open(rig) == RIG_OK) == cases[i].opens);
+        TEST_CHECK(smartsdr_mock_saw(&m, "client bind") == cases[i].bound);
+        TEST_CHECK(smartsdr_mock_saw(&m, "client gui")
+                   == (cases[i].opens && !cases[i].bound));
+        if (cases[i].opens)
+        {
+            rig_close(rig);
+        }
+        rig_cleanup(rig);
+        smartsdr_mock_stop(&m);
+    }
+}
+
+
+static ptt_t ptt_after(struct smartsdr_mock *m, RIG *rig, const char *status)
+{
+    char ping[] = "ping";
+    ptt_t ptt = RIG_PTT_OFF;
+
+    smartsdr_mock_push_status(m, status);
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    TEST_ASSERT(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+    return ptt;
+}
+
+
+/* Whoever keys the station, this rig's transmit slice is on the air. */
+static void test_attached_ptt_readback(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    rig = open_attached(&m);
+    rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+    TEST_CHECK(ptt_after(&m, rig, ON_THE_AIR STATION) == RIG_PTT_ON);
+    TEST_CHECK(ptt_after(&m, rig, ON_THE_AIR OTHER_STATION) == RIG_PTT_OFF);
+    TEST_CHECK(ptt_after(&m, rig, "interlock state=READY tx_client_handle=0x00000000")
+               == RIG_PTT_OFF);
+
+    smartsdr_mock_on_cmd_status(&m, "slice create", STATION_C "tx=0", 0, 0);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_push_status(&m, "slice 0 tx=0");
+    smartsdr_mock_push_status(&m, "slice 5 tx=1");
+    TEST_CHECK(ptt_after(&m, rig, ON_THE_AIR STATION) == RIG_PTT_ON);
+    TEST_CHECK(ptt_after(&m, rig, ON_THE_AIR OTHER_STATION) == RIG_PTT_OFF);
+    close_on_mock(rig, &m);
+}
+
+
+/* Another station has slice number 0, so letters and numbers differ. */
+#define FOREIGN_0     "slice 0 in_use=1 RF_frequency=7.074000 client_handle=" \
+                      OTHER_STATION " index_letter=A mode=DIGU tx=1"
+#define SECOND_A      "slice 1 in_use=1 RF_frequency=14.074000 client_handle=" \
+                      STATION " index_letter=A mode=DIGU tx=1 active=1"
+#define THIRD_B       "slice 2 in_use=1 RF_frequency=14.075000 client_handle=" \
+                      STATION " index_letter=B mode=DIGU tx=0"
+
+static void test_attached_split_slice_is_a_letter_of_the_station(void)
+{
+    struct smartsdr_mock m;
+    char letter[8];
+    RIG *rig;
+
+    start_station(&m);
+    set_station(&m, FOREIGN_0, SECOND_A, THIRD_B);
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "slice"), letter,
+                             sizeof(letter)) == RIG_OK);
+    TEST_CHECK(strcmp(letter, "A") == 0);
+    TEST_MSG("slice reads back as %s", letter);
+    TEST_CHECK(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON, RIG_VFO_SUB) == RIG_OK);
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14076000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 2 tx=1", "xmit 1"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set"));
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+
+    /* Named again while open: still the station's letters. */
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "C") != RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "slice"), "B") != RIG_OK);
+    TEST_CHECK(rig_set_conf(rig, rig_token_lookup(rig, "slice"), "A") == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+
+    set_station(&m, FOREIGN_0, SECOND_A, NULL);
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_CHECK(rig_open(rig) != RIG_OK);
+    TEST_MSG("opened although the slice to transmit on is not there");
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+/* Slice numbers are used again, by any station and for any letter. */
+static void test_attached_slice_number_is_used_again(void)
+{
+    static const struct
+    {
+        const char *name, *slice;
+    } cases[] =
+    {
+        { "by another station", FOREIGN_0 },
+        { "for another letter", "slice 0 in_use=1 RF_frequency=7.074000 client_handle="
+                                STATION " index_letter=B mode=DIGU tx=1" },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        struct smartsdr_mock m;
+        char ping[] = "ping";
+        RIG *rig;
+
+        TEST_CASE(cases[i].name);
+        start_station(&m);
+        rig = open_attached(&m);
+        TEST_CHECK(smartsdr_prop_set(rig, SMARTSDR_P_AUDIO_MUTE, "1") == RIG_OK);
+        smartsdr_mock_push_status(&m, "slice 0 in_use=0");
+        smartsdr_mock_push_status(&m, cases[i].slice);
+        TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+        smartsdr_mock_forget(&m);
+        TEST_CHECK(rig_set_freq(rig, RIG_VFO_CURR, 7076000) != RIG_OK);
+        TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune"));
+        TEST_CHECK(smartsdr_prop_set(rig, SMARTSDR_P_AUDIO_MUTE, "1") != RIG_OK);
+        TEST_CHECK(!smartsdr_mock_saw(&m, "audio_mute"));
+        TEST_CHECK(!smartsdr_prop_valid(priv_of(rig), SMARTSDR_P_RF_FREQUENCY));
+        close_on_mock(rig, &m);
+    }
+}
+
+
+static void test_attached_morse_goes_out_on_our_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=0", STATION_C "tx=1", NULL);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_send_morse(rig, RIG_VFO_CURR, "TEST") == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 0 tx=1", "cwx send"));
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_push_status(&m, "slice 0 tx=0");
+    smartsdr_mock_push_status(&m, "slice 5 tx=1");
+    TEST_ASSERT(smartsdr_transaction(rig, (char *)"ping") == RIG_OK);
+    smartsdr_mock_fail(&m, "slice set 0 tx=1", "50000001");
+    TEST_CHECK(smartsdr_send_morse(rig, RIG_VFO_CURR, "TEST") != RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "cwx send"));
+    close_on_mock(rig, &m);
+}
+
+
+/* An open that fails after it learned what was left behind passes it on. */
+static void test_station_left_keyed_through_a_failed_open(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    lose_connection(&m, rig, 0);
+
+    set_station(&m, STATION_A "tx=1", NULL, ON_THE_AIR STATION);
+    smartsdr_mock_fail(&m, "xmit 0", "50000043");
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) != RIG_OK);
+    rig_cleanup(rig);
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_MSG("the station was left keyed");
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
+    { "station_choice", test_station_choice },
+    { "station_elsewhere_reopened", test_station_elsewhere_reopened },
+    { "attached_split_off_leaves_the_transmitter", test_attached_split_off_leaves_the_transmitter },
+    { "attached_refused_ptt", test_attached_refused_ptt },
+    { "station_left_keyed", test_station_left_keyed },
+    { "split_slice_left_behind", test_split_slice_left_behind },
+    { "station_left_keyed_after_automatic_reconnect", test_station_left_keyed_after_automatic_reconnect },
+    { "attached_audio_source", test_attached_audio_source },
+    { "models_and_smartsdr", test_models_and_smartsdr },
+    { "attached_ptt_readback", test_attached_ptt_readback },
+    { "attached_split_slice_is_a_letter_of_the_station", test_attached_split_slice_is_a_letter_of_the_station },
+    { "attached_slice_number_is_used_again", test_attached_slice_number_is_used_again },
+    { "attached_morse_goes_out_on_our_slice", test_attached_morse_goes_out_on_our_slice },
+    { "station_left_keyed_through_a_failed_open", test_station_left_keyed_through_a_failed_open },
     { "login_slice_is_not_a_second_vfo", test_login_slice_is_not_a_second_vfo },
     { "sub_frequency_never_aliases_main", test_sub_frequency_never_aliases_main },
     { "invalid_sub_mode_does_not_create_split", test_invalid_sub_mode_does_not_create_split },
