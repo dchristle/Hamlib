@@ -537,7 +537,7 @@ void test_ptt_refuses_foreign_owned_slice_without_keying(void)
                                 "client_handle=0x" SMARTSDR_MOCK_HANDLE
                                 " mode=USB tx=1 active=1 txant=ANT1", 0, 0);
 
-    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    rig = rig_init(RIG_MODEL_SMARTSDR);
     TEST_ASSERT(rig != NULL);
     smartsdr_mock_pathname(&m, path, sizeof(path));
     rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), path);

@@ -373,6 +373,7 @@ int smartsdr_tx_prepare(RIG *rig)
     int tx_slice;
     int holds_tx;
     int routed;
+    int attached;
     uint64_t generation;
     uint64_t tx_incarnation;
     int retval;
@@ -388,6 +389,7 @@ int smartsdr_tx_prepare(RIG *rig)
         return -RIG_ENAVAIL;
     }
     generation = priv->session_gen;
+    attached = priv->attached_handle != 0U;
     tx_slice = smartsdr_ptt_slice(priv);
 
     if (tx_slice < 0)
@@ -402,12 +404,12 @@ int smartsdr_tx_prepare(RIG *rig)
     if (smartsdr_slice_owned_by_other(priv, tx_slice))
     {
         uint32_t owner = priv->slices[tx_slice].client_handle;
-        uint32_t self = priv->client_handle;
+        uint32_t self = smartsdr_station_handle(priv);
         smartsdr_state_unlock(priv);
         rig_debug(RIG_DEBUG_ERR,
-                  "%s: refusing PTT on slice %c owned by station 0x%x "
-                  "(this client is 0x%x)\n",
-                  __func__, 'A' + tx_slice, (unsigned)owner, (unsigned)self);
+                  "%s: refusing PTT on slice number %d owned by station 0x%x "
+                  "(this rig works for 0x%x)\n",
+                  __func__, tx_slice, (unsigned)owner, (unsigned)self);
         return -RIG_ENAVAIL;
     }
 
@@ -424,8 +426,10 @@ int smartsdr_tx_prepare(RIG *rig)
 
     /* slice= is not optional: the radio rejects the command outright unless
      * it accompanies tx=, so both operands are needed to route the transmit
-     * slice's DAX audio to the transmitter. DAX channels are 1-based. */
-    if (!routed)
+     * slice's DAX audio to the transmitter. DAX channels are 1-based.
+     * An attached rig leaves it alone: the station has its own routing, and
+     * this command would move the slice to another DAX channel. */
+    if (!routed && !attached)
     {
         SNPRINTF(cmd, sizeof(cmd), "dax audio set %d slice=%d tx=1",
                  tx_slice + 1, tx_slice);
@@ -477,6 +481,8 @@ int smartsdr_tx_prepare(RIG *rig)
 
 int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 {
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    uint8_t was_keyed;
     int retval;
     ENTERFUNC;
 
@@ -485,7 +491,17 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
      * split. */
     if (!ptt)
     {
-        RETURNFUNC(smartsdr_transaction(rig, "xmit 0"));
+        retval = smartsdr_transaction(rig, "xmit 0");
+
+        if (retval == RIG_OK)
+        {
+            smartsdr_state_lock(priv);
+            priv->attached_keyed = 0;
+            smartsdr_state_unlock(priv);
+            smartsdr_restore_station_dax(rig);
+        }
+
+        RETURNFUNC(retval);
     }
 
     retval = smartsdr_tx_prepare(rig);
@@ -495,7 +511,24 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
         RETURNFUNC(retval);
     }
 
-    RETURNFUNC(smartsdr_transaction(rig, "xmit 1"));
+    smartsdr_state_lock(priv);
+    was_keyed = priv->attached_keyed;
+    priv->attached_keyed = priv->attached_handle != 0U;
+    smartsdr_state_unlock(priv);
+
+    retval = smartsdr_transaction(rig, "xmit 1");
+
+    /* Refused, so there is nothing to unkey later: by then it could be the
+     * operator who is transmitting. Without an answer it may be keyed. */
+    if (retval == -RIG_ERJCTED || retval == -RIG_ENAVAIL
+            || retval == -RIG_EINVAL)
+    {
+        smartsdr_state_lock(priv);
+        priv->attached_keyed = was_keyed;
+        smartsdr_state_unlock(priv);
+    }
+
+    RETURNFUNC(retval);
 }
 
 int smartsdr_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
@@ -607,6 +640,7 @@ int smartsdr_get_mode(RIG *rig, vfo_t vfo, rmode_t *mode, pbwidth_t *width)
 
 int smartsdr_send_morse(RIG *rig, vfo_t vfo, const char *msg)
 {
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     ENTERFUNC;
 
     int retval;
@@ -619,6 +653,18 @@ int smartsdr_send_morse(RIG *rig, vfo_t vfo, const char *msg)
     if (!newmsg)
     {
         RETURNFUNC(-RIG_ENOMEM);
+    }
+
+    /* The station sends on its transmit slice, which can be the operator's. */
+    if (priv->attached_handle != 0U)
+    {
+        retval = smartsdr_tx_prepare(rig);
+
+        if (retval != RIG_OK)
+        {
+            free(newmsg);
+            RETURNFUNC(retval);
+        }
     }
 
     memcpy(newmsg, msg, msg_len + 1);

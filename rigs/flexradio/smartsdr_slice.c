@@ -27,6 +27,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@
 
 #include "hamlib/rig.h"
 #include "hamlib/rig_state.h"
+#include "hamlib/port.h"
 #include "misc.h"
 #include "cache.h"
 #include "smartsdr_priv.h"
@@ -171,6 +173,12 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
         priv->slices[slicenum].in_use = 1;
     }
 
+    v = smartsdr_status_find(line, "index_letter");
+    if (v && *v >= 'A' && *v <= 'H')
+    {
+        priv->slices[slicenum].letter = *v;
+    }
+
     v = smartsdr_status_find(line, "pan");
     if (v)
     {
@@ -242,6 +250,14 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
             priv->slices[slicenum].mode_seen = 1;
         }
     }
+}
+
+
+/* The station whose slices this client creates and keys. */
+uint32_t smartsdr_station_handle(const struct smartsdr_priv_data *priv)
+{
+    return priv->attached_handle != 0U ? priv->attached_handle
+           : priv->client_handle;
 }
 
 
@@ -395,13 +411,54 @@ int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
     if (priv->split_tx_slice >= 0
             && priv->split_tx_slice < SMARTSDR_MAX_SLICES
             && priv->split_tx_slice != priv->slicenum
-            && (priv->split_tx_slice == priv->split_slice_override
+            && ((priv->attached_handle == 0U
+                 && priv->split_tx_slice == priv->split_slice_override)
                 || priv->slices[priv->split_tx_slice].in_use))
     {
         return priv->split_tx_slice;
     }
 
     return -1;
+}
+
+
+int smartsdr_station_slice(const struct smartsdr_priv_data *priv, char letter)
+{
+    int i;
+
+    for (i = 0; i < SMARTSDR_MAX_SLICES; i++)
+    {
+        if (priv->slices[i].in_use
+                && priv->slices[i].client_handle == priv->attached_handle
+                && priv->slices[i].letter == letter)
+        {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+
+/* The slice to use for split: the one split_slice names, or else the one in
+ * use as the transmit slice, -1 if there is none. Called with the state lock
+ * held. */
+static int choose_split_slice(const struct smartsdr_priv_data *priv, int *slice)
+{
+    if (priv->split_slice_override < 0)
+    {
+        *slice = smartsdr_effective_tx_slice(priv);
+        return RIG_OK;
+    }
+
+    if (priv->attached_handle == 0U)
+    {
+        *slice = priv->split_slice_override;
+        return RIG_OK;
+    }
+
+    *slice = smartsdr_station_slice(priv, (char)('A' + priv->split_slice_override));
+    return *slice >= 0 ? RIG_OK : -RIG_ENAVAIL;
 }
 
 
@@ -413,7 +470,14 @@ int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv)
     }
 
     return priv->slices[priv->slicenum].in_use
-           && (!priv->own_slice || priv->own_slice_bound);
+           && (!priv->own_slice || priv->own_slice_bound)
+           /* Once the slice is closed, its number can go to another one, of
+            * any station. */
+           && (priv->attached_handle == 0U
+               || (priv->slices[priv->slicenum].client_handle
+                   == priv->attached_handle
+                   && priv->slices[priv->slicenum].letter
+                   == priv->wanted_letter));
 }
 
 
@@ -433,10 +497,12 @@ int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv)
 int smartsdr_slice_owned_by_other(const struct smartsdr_priv_data *priv,
                                   int slice)
 {
+    uint32_t self = smartsdr_station_handle(priv);
+
     return slice >= 0 && slice < SMARTSDR_MAX_SLICES
-           && priv->client_handle != 0U
+           && self != 0U
            && priv->slices[slice].client_handle != 0U
-           && priv->slices[slice].client_handle != priv->client_handle;
+           && priv->slices[slice].client_handle != self;
 }
 
 
@@ -693,7 +759,7 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
         smartsdr_state_lock(priv);
         priv->split_created_slice = created;
         priv->slices[created].in_use = 1;
-        priv->slices[created].client_handle = priv->client_handle;
+        priv->slices[created].client_handle = smartsdr_station_handle(priv);
         priv->slices[created].freq_hz = (double)freq;
         created_incarnation = priv->slices[created].incarnation;
         smartsdr_state_unlock(priv);
@@ -851,6 +917,198 @@ int smartsdr_create_split_slice(RIG *rig)
 }
 
 
+/* ------------------------------------------------------------------ */
+/* Left behind by a lost connection                                    */
+/* ------------------------------------------------------------------ */
+
+/* The radio undoes nothing when a client that works for a station goes away:
+ * the station can stay keyed and keeps the split slice. An application reopens
+ * with a new RIG, so what is left behind is remembered outside of it. */
+#define LEFT_BEHIND_MAX    8
+#define LEFT_BEHIND_MS     (2 * 60 * 1000)
+#define TX_STATUS_WAIT_MS  1000
+
+struct left_behind
+{
+    char radio[HAMLIB_FILPATHLEN];
+    uint32_t station;       /* zero when the entry is free */
+    int keyed_slice;        /* slice the station was keyed on, else -1 */
+    int split_slice;        /* split slice created there, else -1 */
+    double split_hz;
+    int64_t when_ms;
+};
+
+static struct left_behind left_behind[LEFT_BEHIND_MAX];
+static pthread_mutex_t left_behind_lock = PTHREAD_MUTEX_INITIALIZER;
+
+
+void smartsdr_note_left_behind(RIG *rig, int64_t when_ms)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct left_behind note;
+    int i, slot = 0;
+
+    memset(&note, 0, sizeof(note));
+    SNPRINTF(note.radio, sizeof(note.radio), "%s", RIGPORT(rig)->pathname);
+
+    smartsdr_state_lock(priv);
+    note.when_ms = when_ms;
+    note.station = priv->attached_handle;
+    note.keyed_slice = priv->attached_keyed ? smartsdr_ptt_slice(priv) : -1;
+    note.split_slice = priv->split_created_slice;
+    if (note.split_slice >= 0)
+    {
+        note.split_hz = priv->slices[note.split_slice].freq_hz;
+    }
+    smartsdr_state_unlock(priv);
+
+    if (note.station == 0U || (note.keyed_slice < 0 && note.split_slice < 0))
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&left_behind_lock);
+    for (i = 0; i < LEFT_BEHIND_MAX; i++)
+    {
+        /* Every attempt to reconnect notes the same again. */
+        if (left_behind[i].station == note.station
+                && left_behind[i].keyed_slice == note.keyed_slice
+                && left_behind[i].split_slice == note.split_slice
+                && strcmp(left_behind[i].radio, note.radio) == 0)
+        {
+            slot = i;
+            break;
+        }
+        if (left_behind[slot].station != 0U && left_behind[i].station == 0U)
+        {
+            slot = i;
+        }
+        else if (left_behind[slot].station != 0U
+                 && left_behind[i].when_ms < left_behind[slot].when_ms)
+        {
+            slot = i;
+        }
+    }
+    left_behind[slot] = note;
+    pthread_mutex_unlock(&left_behind_lock);
+}
+
+
+static int take_left_behind(const char *radio, uint32_t station,
+                            struct left_behind *note)
+{
+    int i, found = 0;
+
+    pthread_mutex_lock(&left_behind_lock);
+    for (i = 0; i < LEFT_BEHIND_MAX && !found; i++)
+    {
+        if (left_behind[i].station == station
+                && strcmp(left_behind[i].radio, radio) == 0)
+        {
+            *note = left_behind[i];
+            left_behind[i].station = 0U;
+            found = smartsdr_now_ms() - note->when_ms < LEFT_BEHIND_MS;
+        }
+    }
+    pthread_mutex_unlock(&left_behind_lock);
+    return found;
+}
+
+
+/* The radio tells a new client who transmits in its own time, which can be
+ * after it has answered every subscription. */
+static void wait_for_tx_status(struct smartsdr_priv_data *priv)
+{
+    int64_t deadline = smartsdr_now_ms() + TX_STATUS_WAIT_MS;
+    int seen;
+
+    for (;;)
+    {
+        smartsdr_state_lock(priv);
+        seen = priv->tx_status_seen;
+        smartsdr_state_unlock(priv);
+
+        if (seen || smartsdr_now_ms() >= deadline)
+        {
+            break;
+        }
+
+        hl_usleep(20 * 1000);
+    }
+
+    if (!seen)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: the radio does not say whether it still "
+                  "transmits; a lost connection may have left it keyed\n",
+                  __func__);
+    }
+}
+
+
+/* Undo what an earlier connection left at the attached station, as far as the
+ * radio still shows it: the operator may have dealt with it, and may be the
+ * one transmitting now. */
+static void undo_left_behind(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct left_behind note;
+    uint32_t station;
+
+    smartsdr_state_lock(priv);
+    station = priv->attached_handle;
+    priv->attached_keyed = 0;
+    smartsdr_state_unlock(priv);
+
+    while (take_left_behind(RIGPORT(rig)->pathname, station, &note))
+    {
+        int keyed, slice = note.split_slice;
+
+        priv->left_behind_ms = note.when_ms;
+
+        if (note.keyed_slice >= 0)
+        {
+            wait_for_tx_status(priv);
+        }
+
+        smartsdr_state_lock(priv);
+        keyed = note.keyed_slice >= 0
+                && strcmp(priv->props[SMARTSDR_P_STATE].sval, "TRANSMITTING") == 0
+                && priv->interlock_tx_client_handle_seen
+                && priv->interlock_tx_client_handle == station
+                && priv->slices[note.keyed_slice].client_handle == station
+                && priv->slices[note.keyed_slice].tx_order != 0;
+        if (keyed)
+        {
+            /* Until it is unkeyed, so that closing tries again. */
+            priv->attached_keyed = 1;
+        }
+        if (slice >= 0 && priv->slices[slice].in_use
+                && priv->slices[slice].client_handle == station
+                && priv->slices[slice].letter != priv->wanted_letter
+                && fabs(priv->slices[slice].freq_hz - note.split_hz) < 2.0)
+        {
+            priv->split_created_slice = slice;
+        }
+        smartsdr_state_unlock(priv);
+
+        if (keyed)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: unkeying the station, which the lost "
+                      "connection left keyed\n", __func__);
+            if (smartsdr_transaction(rig, "xmit 0") != RIG_OK)
+            {
+                return;
+            }
+            smartsdr_state_lock(priv);
+            priv->attached_keyed = 0;
+            smartsdr_state_unlock(priv);
+        }
+
+        (void)remove_owned_slice(rig, &priv->split_created_slice);
+    }
+}
+
+
 /* Default state for a slice created because the configured one was absent.
  * A frequency is required (see smartsdr_slice_create), and nothing is known
  * about the operator's setup at this point, so these are plain defaults the
@@ -936,7 +1194,43 @@ int smartsdr_ensure_slice(RIG *rig)
     int adopted = -1;
     int old_slice;
 
+    if (priv->attached_handle != 0U)
+    {
+        undo_left_behind(rig);
+    }
+
     smartsdr_state_lock(priv);
+    if (priv->attached_handle != 0U)
+    {
+        char missing = '\0';
+        int main_slice = smartsdr_station_slice(priv, priv->wanted_letter);
+        int split = -1;
+
+        if (main_slice < 0)
+        {
+            missing = priv->wanted_letter;
+        }
+        else if (choose_split_slice(priv, &split) != RIG_OK)
+        {
+            missing = (char)('A' + priv->split_slice_override);
+        }
+        else
+        {
+            bind_slice_state(priv, main_slice);
+            priv->split_tx_slice = priv->split_slice_override >= 0 ? split : -1;
+        }
+        smartsdr_state_unlock(priv);
+
+        if (missing != '\0')
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: slice %c is not open in SmartSDR\n",
+                      __func__, missing);
+            return -RIG_ENAVAIL;
+        }
+
+        (void)smartsdr_sync_display_slice_status(rig);
+        return RIG_OK;
+    }
     old_slice = priv->slicenum;
     if (priv->own_slice)
     {
@@ -1193,7 +1487,7 @@ static int set_split(RIG *rig, split_t split)
     if (split == RIG_SPLIT_OFF)
     {
         int main_slice;
-        int main_foreign;
+        int leave_tx;
 
         smartsdr_state_lock(priv);
         if (!smartsdr_main_slice_bound(priv))
@@ -1202,10 +1496,13 @@ static int set_split(RIG *rig, split_t split)
             return -RIG_ENAVAIL;
         }
         main_slice = priv->slicenum;
-        main_foreign = smartsdr_slice_owned_by_other(priv, main_slice);
+        /* An attached station's operator may have TX on a slice of their own.
+         * Keying moves it when it has to. */
+        leave_tx = smartsdr_slice_owned_by_other(priv, main_slice)
+                   || priv->attached_handle != 0U;
         smartsdr_state_unlock(priv);
 
-        if (main_foreign)
+        if (leave_tx)
         {
             /* Keep live split routing intact if removing the owned split
              * slice fails, so the backend stays aligned with the radio. */
@@ -1239,8 +1536,12 @@ static int set_split(RIG *rig, split_t split)
     }
 
     smartsdr_state_lock(priv);
-    tx_slice = priv->split_slice_override >= 0
-               ? priv->split_slice_override : smartsdr_effective_tx_slice(priv);
+    retval = choose_split_slice(priv, &tx_slice);
+    if (retval != RIG_OK)
+    {
+        smartsdr_state_unlock(priv);
+        return retval;
+    }
     if (tx_slice >= 0 && tx_slice != priv->slicenum)
     {
         priv->split_tx_slice = tx_slice;
@@ -1421,8 +1722,7 @@ static int prepare_split(RIG *rig, const struct split_settings *settings)
 
     pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_state_lock(priv);
-    slice = priv->split_slice_override >= 0
-            ? priv->split_slice_override : smartsdr_effective_tx_slice(priv);
+    retval = choose_split_slice(priv, &slice);
     if (slice == priv->slicenum)
     {
         slice = -1;
@@ -1431,6 +1731,10 @@ static int prepare_split(RIG *rig, const struct split_settings *settings)
     if (priv->session_lost)
     {
         retval = -RIG_EIO;
+    }
+    else if (retval != RIG_OK)
+    {
+        /* The slice split_slice names is not open. */
     }
     else if (slice < 0)
     {

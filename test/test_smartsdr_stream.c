@@ -316,12 +316,12 @@ static void iq_rx_body(int do_prep)
         TEST_ASSERT(0 && "simflex failed to listen on chosen TCP port");
     }
 
-    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    rig = rig_init(RIG_MODEL_SMARTSDR);
 
     if (!rig)
     {
         stop_simflex(&sim);
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
@@ -465,12 +465,12 @@ static void audio_rx_body(void)
         TEST_ASSERT(0 && "simflex failed to listen on chosen TCP port");
     }
 
-    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    rig = rig_init(RIG_MODEL_SMARTSDR);
 
     if (!rig)
     {
         stop_simflex(&sim);
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
@@ -551,7 +551,7 @@ void test_audio_rx_smartlink_radio(void)
  * 14.100 USB and slice B on 7.100 LSB, model 23005 reported slice B's values. */
 void test_parse_status_other_slice_does_not_leak(void)
 {
-    RIG *rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    RIG *rig = rig_init(RIG_MODEL_SMARTSDR);
     struct smartsdr_priv_data *priv;
     freq_t freq_before;
     rmode_t mode_before;
@@ -561,7 +561,7 @@ void test_parse_status_other_slice_does_not_leak(void)
 
     if (!rig)
     {
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     priv = (struct smartsdr_priv_data *)
@@ -626,12 +626,12 @@ static RIG *open_rig_on_simflex(struct simflex_proc *sim)
         TEST_ASSERT(0 && "simflex failed to listen");
     }
 
-    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    rig = rig_init(RIG_MODEL_SMARTSDR);
 
     if (!rig)
     {
         stop_simflex(sim);
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);
@@ -701,14 +701,14 @@ void test_set_mode_width_is_sent(void)
  * them, so reads started failing after ordinary traffic. */
 void test_props_survive_status_churn(void)
 {
-    RIG *rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    RIG *rig = rig_init(RIG_MODEL_SMARTSDR);
     struct smartsdr_priv_data *priv;
     char line[2048];
     int i;
 
     if (!rig)
     {
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     priv = (struct smartsdr_priv_data *)
@@ -764,13 +764,13 @@ void test_props_survive_status_churn(void)
  * FLEX-8400M with pan centre 14.150 while the slice stayed on 14.100. */
 void test_pan_center_tracked_separately_from_slice(void)
 {
-    RIG *rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    RIG *rig = rig_init(RIG_MODEL_SMARTSDR);
     struct smartsdr_priv_data *priv;
     char line[512];
 
     if (!rig)
     {
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     priv = (struct smartsdr_priv_data *)
@@ -845,12 +845,12 @@ void test_session_loss_fails_the_stream(void)
         TEST_ASSERT(0 && "simflex failed to listen");
     }
 
-    rig = rig_init(RIG_MODEL_SMARTSDR_A);
+    rig = rig_init(RIG_MODEL_SMARTSDR);
 
     if (!rig)
     {
         stop_simflex(&sim);
-        TEST_ASSERT(0 && "rig_init(SMARTSDR_A) failed");
+        TEST_ASSERT(0 && "rig_init(SMARTSDR) failed");
     }
 
     snprintf(rigpath, sizeof(rigpath), "127.0.0.1:%d", tcp_port);

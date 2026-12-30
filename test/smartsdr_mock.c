@@ -1415,6 +1415,21 @@ void smartsdr_mock_on_cmd_status(struct smartsdr_mock *m, const char *prefix,
 }
 
 
+void smartsdr_mock_station(struct smartsdr_mock *m, const char *handle,
+                           const char *name, const char *ip)
+{
+    char line[256];
+
+    snprintf(line, sizeof(line), "client %s connected local_ptt=1 "
+             "client_id=ID-%s program=SmartSDR-Win station=%s",
+             handle, handle, name);
+    smartsdr_mock_on_cmd_status(m, "sub client all", line, 0, 0);
+    snprintf(line, sizeof(line), "stream 0x04000008 type=remote_audio_rx "
+             "compression=OPUS client_handle=%s ip=%s", handle, ip);
+    smartsdr_mock_on_cmd_status(m, "sub audio all", line, 0, 0);
+}
+
+
 void smartsdr_mock_clear_cmd_status(struct smartsdr_mock *m)
 {
     pthread_mutex_lock(&m->lock);

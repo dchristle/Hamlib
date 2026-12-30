@@ -36,6 +36,7 @@
 #include "misc.h"
 #include "smartsdr_conf.h"
 #include "smartsdr_props.h"
+#include "smartsdr_slice.h"
 #include "smartsdr_stream.h"
 
 
@@ -70,7 +71,8 @@ const struct confparams smartsdr_config_params[] =
         "What to do when the configured slice is not on the radio: create "
         "one and remove it again on close, or fail rig_open. The radio "
         "chooses the index of a new slice, so creating one can only satisfy "
-        "a rig that did not name a particular slice.",
+        "a rig that did not name a particular slice. Not used with a "
+        "running SmartSDR: the slice has to be open there.",
         "CREATE", RIG_CONF_COMBO, { .c = { .combostr = { "CREATE", "FAIL", NULL } } }
     },
     {
@@ -85,6 +87,14 @@ const struct confparams smartsdr_config_params[] =
         "Slice letter A-H this rig controls. A is the default, and every "
         "other slice is reached by naming it here.",
         "A", RIG_CONF_STRING, {}
+    },
+    {
+        TOK_STATION, "station", "SmartSDR station",
+        "Name of the SmartSDR station whose slices this rig uses. Empty means "
+        "the SmartSDR on this computer, or else the only one connected if DAX "
+        "runs on this computer, with TX on or receiving a slice. Needed "
+        "otherwise. Not used by the Receive IQ model.",
+        "", RIG_CONF_STRING, {}
     },
     {
         TOK_SPLIT_SLICE, "split_slice", "Split transmit slice",
@@ -142,6 +152,14 @@ static int smartsdr_slice_letter_to_num(const char *val)
     n = toupper((unsigned char)val[0]) - 'A';
 
     return (n >= 0 && n < SMARTSDR_MAX_SLICES) ? n : -1;
+}
+
+
+/* The letter of this rig's slice, as SmartSDR shows it when working for one. */
+static char own_slice_letter(const struct smartsdr_priv_data *priv)
+{
+    return priv->attached_handle != 0U ? priv->wanted_letter
+           : (char)('A' + priv->slicenum);
 }
 
 
@@ -302,11 +320,30 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 
         if (!priv->own_slice)
         {
+            char letter = (char)('A' + n);
+
+            /* Open and working for a SmartSDR, the rig stays with its slice. */
+            if (priv->attached_handle != 0U && priv->control_started)
+            {
+                return letter == priv->wanted_letter ? RIG_OK : -RIG_ENAVAIL;
+            }
+
             priv->slicenum = n;
+            priv->wanted_letter = letter;
             priv->slice_explicit = 1;
         }
         return RIG_OK;
     }
+
+    case TOK_STATION:
+        if (val != NULL && strlen(val) >= sizeof(priv->station))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: station name is too long\n", __func__);
+            return -RIG_EINVAL;
+        }
+
+        SNPRINTF(priv->station, sizeof(priv->station), "%s", val ? val : "");
+        return RIG_OK;
 
     case TOK_SPLIT_SLICE:
         if (val == NULL || val[0] == '\0')
@@ -324,6 +361,7 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
 
         {
             int n = smartsdr_slice_letter_to_num(val);
+            int slice;
 
             if (n < 0)
             {
@@ -332,7 +370,7 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
                 return -RIG_EINVAL;
             }
 
-            if (n == priv->slicenum)
+            if ('A' + n == own_slice_letter(priv))
             {
                 rig_debug(RIG_DEBUG_ERR,
                           "%s: split_slice must differ from the rig's own "
@@ -341,13 +379,20 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             }
 
             smartsdr_state_lock(priv);
-            priv->split_slice_override = n;
-            priv->split_tx_slice = n;
-            priv->selected_sub = -1;
+            slice = n;
+            if (priv->attached_handle != 0U && priv->control_started)
+            {
+                slice = smartsdr_station_slice(priv, (char)('A' + n));
+            }
+            if (slice >= 0)
+            {
+                priv->split_slice_override = n;
+                priv->split_tx_slice = slice;
+                priv->selected_sub = -1;
+            }
             smartsdr_state_unlock(priv);
+            return slice >= 0 ? RIG_OK : -RIG_ENAVAIL;
         }
-
-        return RIG_OK;
 
     default:
         return -RIG_EINVAL;
@@ -408,7 +453,11 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         return RIG_OK;
 
     case TOK_SLICE:
-        SNPRINTF(val, val_len, "%c", 'A' + priv->slicenum);
+        SNPRINTF(val, val_len, "%c", own_slice_letter(priv));
+        return RIG_OK;
+
+    case TOK_STATION:
+        SNPRINTF(val, val_len, "%s", priv->station);
         return RIG_OK;
 
     case TOK_SPLIT_SLICE:

@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 
 /* Socket headers come from stream_proto.h, which picks the right set for the
  * host; do not include them directly. */
@@ -402,8 +403,13 @@ int smartsdr_control_start(RIG *rig)
     priv->dax_tx_routed_slice = -1;
     priv->interlock_tx_client_handle = 0U;
     priv->interlock_tx_client_handle_seen = 0;
+    priv->tx_status_seen = 0;
     priv->own_slice_bound = 0;
     priv->client_handle = 0;
+    memset(priv->stations, 0, sizeof(priv->stations));
+    memset(priv->local_handles, 0, sizeof(priv->local_handles));
+    memset(priv->dax_handles, 0, sizeof(priv->dax_handles));
+    priv->attached_handle = 0U;
     priv->slice_pan_id = 0U;
     priv->slice_waterfall_id = 0U;
     priv->pan_waterfall_bind_pan_id = 0U;
@@ -1060,6 +1066,7 @@ static void smartsdr_report_session_loss(RIG *rig, unsigned reason,
     }
 
     priv->session_lost_reason = reason;
+    priv->session_lost_ms = smartsdr_now_ms();
     priv->session_lost = 1;
     generation = priv->session_gen;
 
@@ -1135,6 +1142,326 @@ static void *smartsdr_keepalive(void *arg)
     return NULL;
 }
 
+/* Status words end at a space; the radio writes a space inside one as 0x7f. */
+static void copy_status_word(char *to, size_t size, const char *from)
+{
+    size_t n = 0;
+
+    while (from && (unsigned char)from[n] > ' ' && n + 1 < size)
+    {
+        to[n] = from[n] == 0x7f ? ' ' : from[n];
+        n++;
+    }
+
+    to[n] = '\0';
+}
+
+
+/* Which stations are connected, and which clients stream to this computer.
+ * Called with the state lock held. */
+static void smartsdr_absorb_station_status(RIG *rig, const char *line)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    const char *sub = strstr(line, "|client 0x");
+    int i;
+
+    if (sub != NULL)
+    {
+        uint32_t handle = (uint32_t)strtoul(sub + 8, NULL, 16);
+        struct smartsdr_station *entry = NULL;
+
+        for (i = 0; i < SMARTSDR_MAX_STATIONS; i++)
+        {
+            if (priv->stations[i].handle == handle)
+            {
+                entry = &priv->stations[i];
+                break;
+            }
+
+            if (entry == NULL && priv->stations[i].handle == 0U)
+            {
+                entry = &priv->stations[i];
+            }
+        }
+
+        if (entry == NULL || handle == 0U)
+        {
+            return;
+        }
+
+        memset(entry, 0, sizeof(*entry));
+
+        if (strstr(sub, " disconnected") == NULL)
+        {
+            entry->handle = handle;
+            copy_status_word(entry->client_id, sizeof(entry->client_id),
+                             smartsdr_status_find(line, "client_id"));
+            copy_status_word(entry->program, sizeof(entry->program),
+                             smartsdr_status_find(line, "program"));
+            copy_status_word(entry->name, sizeof(entry->name),
+                             smartsdr_status_find(line, "station"));
+        }
+
+        return;
+    }
+
+    if (strstr(line, "|stream 0x") != NULL)
+    {
+        const char *type = smartsdr_status_find(line, "type");
+        const char *h = smartsdr_status_find(line, "client_handle");
+        uint32_t handle = h ? (uint32_t)strtoul(h, NULL, 16) : 0U;
+        uint32_t *handles = NULL;
+        char ip[INET_ADDRSTRLEN], slice[4];
+        struct sockaddr_in here;
+        socklen_t len = sizeof(here);
+
+        copy_status_word(ip, sizeof(ip), smartsdr_status_find(line, "ip"));
+        copy_status_word(slice, sizeof(slice), smartsdr_status_find(line, "slice"));
+
+        /* SmartSDR's own audio carries its station's handle. That of the DAX
+         * program carries the program's, and can be for a station that is
+         * elsewhere. Its receive stream is there only while a program uses
+         * the sound device, its transmit stream as long as TX is on in DAX. */
+        if (type != NULL && strncmp(type, "remote_audio_rx", 15) == 0)
+        {
+            handles = priv->local_handles;
+        }
+        else if (type != NULL
+                 && (strncmp(type, "dax_tx", 6) == 0
+                     || (strncmp(type, "dax_rx", 6) == 0 && slice[0] != '\0')))
+        {
+            handles = priv->dax_handles;
+        }
+
+        if (handles == NULL || handle == 0U || ip[0] == '\0'
+                || getsockname(RIGPORT(rig)->fd, (struct sockaddr *)&here, &len) != 0
+                || here.sin_family != AF_INET
+                || strcmp(ip, inet_ntoa(here.sin_addr)) != 0)
+        {
+            return;
+        }
+
+        for (i = 0; i < SMARTSDR_MAX_STATIONS; i++)
+        {
+            if (handles[i] == handle || handles[i] == 0U)
+            {
+                handles[i] = handle;
+                return;
+            }
+        }
+    }
+}
+
+
+/* SmartSDR names its station after the computer: the Windows name, which has
+ * no domain and at most 15 characters. */
+static int station_named_after(const char *station, const char *host)
+{
+    size_t n = strcspn(host, ".");
+
+    if (n > 0 && strlen(station) == n && strncasecmp(station, host, n) == 0)
+    {
+        return 1;
+    }
+
+    return n > 15 && strlen(station) == 15
+           && strncasecmp(station, host, 15) == 0;
+}
+
+
+/* Whether DAX on this computer carries audio. The streams of a station of its
+ * own, as another Hamlib can be, say nothing about SmartSDR. The transmit
+ * stream of a Hamlib here that joined a station cannot be told from DAX's.
+ * Called with the state lock held. */
+static int dax_runs_here(const struct smartsdr_priv_data *priv)
+{
+    int i, j;
+
+    for (i = 0; i < SMARTSDR_MAX_STATIONS && priv->dax_handles[i] != 0U; i++)
+    {
+        for (j = 0; j < SMARTSDR_MAX_STATIONS; j++)
+        {
+            if (priv->stations[j].handle == priv->dax_handles[i])
+            {
+                break;
+            }
+        }
+
+        if (j == SMARTSDR_MAX_STATIONS)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The network address set for the rig is the radio's, which every SmartSDR
+ * shares, so it cannot tell whose slices are meant. Unless a station is named
+ * that is the SmartSDR on this computer: another one may have an operator of
+ * its own, who must not be tuned or keyed. The exception is the only one
+ * connected when DAX runs here: that is the one the operator can mean, even if
+ * DAX is still set to a station that has gone. Returns how many stations fit
+ * and sets connected to how many there are. */
+static int smartsdr_choose_station(struct smartsdr_priv_data *priv,
+                                   struct smartsdr_station *chosen,
+                                   int *connected)
+{
+    char host[256] = "";
+    const struct smartsdr_station *last = NULL;
+    int i, j, fits = 0;
+
+    *connected = 0;
+    (void)gethostname(host, sizeof(host) - 1);
+    smartsdr_state_lock(priv);
+
+    for (i = 0; i < SMARTSDR_MAX_STATIONS; i++)
+    {
+        const struct smartsdr_station *s = &priv->stations[i];
+        int wanted;
+
+        if (s->handle == 0U || s->handle == priv->client_handle
+                || s->client_id[0] == '\0' || strcmp(s->program, "Hamlib") == 0)
+        {
+            continue;
+        }
+
+        (*connected)++;
+        last = s;
+
+        if (priv->station[0] != '\0')
+        {
+            wanted = strcasecmp(s->name, priv->station) == 0;
+        }
+        else
+        {
+            wanted = station_named_after(s->name, host);
+
+            for (j = 0; j < SMARTSDR_MAX_STATIONS; j++)
+            {
+                wanted |= priv->local_handles[j] == s->handle;
+            }
+        }
+
+        if (wanted)
+        {
+            *chosen = *s;
+            fits++;
+        }
+    }
+
+    /* A client is listed before it has named its program, and could still turn
+     * out to be another Hamlib. */
+    if (*connected == 1 && fits == 0 && priv->station[0] == '\0'
+            && last->program[0] != '\0' && dax_runs_here(priv))
+    {
+        *chosen = *last;
+        fits = 1;
+    }
+
+    smartsdr_state_unlock(priv);
+    return fits;
+}
+
+
+static int smartsdr_model_names_slice(const RIG *rig)
+{
+    return rig->caps->rig_model >= RIG_MODEL_SMARTSDR_A
+           && rig->caps->rig_model <= RIG_MODEL_SMARTSDR_H;
+}
+
+
+/* The radio keys the station of the client that asks, and a station's DAX
+ * audio reaches only that station's transmitter. Every model but Receive IQ
+ * therefore works for a connected SmartSDR rather than as a station of its
+ * own. Returns 1 when attached, 0 when there is none to attach to and the
+ * model can do without, or a negative error code. */
+static int smartsdr_attach_station(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_station station;
+    char cmd[80];
+    int count, connected, rc;
+
+    rc = smartsdr_transaction(rig, "sub client all");
+
+    if (rc == RIG_OK)
+    {
+        rc = smartsdr_transaction(rig, "sub audio all");
+    }
+
+    if (rc == RIG_OK)
+    {
+        rc = smartsdr_transaction(rig, "ping");
+    }
+
+    if (rc != RIG_OK)
+    {
+        return rc;
+    }
+
+    count = smartsdr_choose_station(priv, &station, &connected);
+
+    if (count == 0 && priv->station[0] != '\0')
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: station %s is not connected to the radio\n",
+                  __func__, priv->station);
+        return -RIG_ENAVAIL;
+    }
+
+    if (count == 0 && connected > 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR is connected, but not recognized "
+                  "as being on this computer; %s\n", __func__,
+                  connected == 1 ? "run DAX on this computer with TX on, or name "
+                  "the station in the station setting"
+                  : "more than one is connected, so name one in the station "
+                  "setting");
+        return -RIG_ENAVAIL;
+    }
+
+    if (count == 0)
+    {
+        /* A slice A-H model means a slice in SmartSDR. As a station of its own
+         * it would open another slice A, and stay on that one when SmartSDR
+         * came back. */
+        if (priv->was_attached || smartsdr_model_names_slice(rig))
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR is not connected\n", __func__);
+            return -RIG_ENAVAIL;
+        }
+
+        return 0;
+    }
+
+    if (count > 1)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: %d connected SmartSDR stations fit; give "
+                  "them different names and name one in the station setting\n",
+                  __func__, count);
+        return -RIG_ENAVAIL;
+    }
+
+    SNPRINTF(cmd, sizeof(cmd), "client bind client_id=%s", station.client_id);
+    rc = smartsdr_transaction(rig, cmd);
+
+    if (rc != RIG_OK)
+    {
+        return rc;
+    }
+
+    smartsdr_state_lock(priv);
+    priv->attached_handle = station.handle;
+    priv->attached_tx_stream = 0;
+    priv->was_attached = 1;
+    smartsdr_state_unlock(priv);
+    rig_debug(RIG_DEBUG_VERBOSE, "%s: working for %s at station %s\n", __func__,
+              station.program, station.name);
+    return 1;
+}
+
+
 /* Registration and subscriptions. Without these the radio grants no stream
  * privileges and sends no status, so a failure here is fatal to the session
  * rather than something to carry on from. Shared by open and reconnect. */
@@ -1156,9 +1483,25 @@ int smartsdr_register_session(RIG *rig)
         "sub tx all",       /* transmit object: RF power, mic, CW, VOX */
         "sub radio all",    /* radio object: which oscillator disciplines it */
     };
-    size_t i;
+    const struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    size_t i = 0;
 
-    for (i = 0; i < sizeof(setup) / sizeof(setup[0]); i++)
+    if (!priv->own_slice)
+    {
+        int attached = smartsdr_attach_station(rig);
+
+        if (attached < 0)
+        {
+            return attached;
+        }
+
+        if (attached)
+        {
+            i = 3;              /* the three lines that make a station */
+        }
+    }
+
+    for (; i < sizeof(setup) / sizeof(setup[0]); i++)
     {
         int rc = smartsdr_transaction(rig, (char *)setup[i]);
 
@@ -1422,6 +1765,7 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
     smartsdr_absorb_display_pan_status(rig, s);
     smartsdr_absorb_meter_status(priv, s);
+    smartsdr_absorb_station_status(rig, s);
 
     /* The radio object says which oscillator it has, which is what decides
      * whether its timestamps are traceable to UTC or merely stable. */
@@ -1452,7 +1796,14 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
         if (transmit != NULL && transmit_band == NULL)
         {
+            long dax;
+
             smartsdr_props_absorb(priv, SMARTSDR_OBJ_TRANSMIT, s);
+
+            if (smartsdr_status_as_long(smartsdr_status_find(s, "dax"), &dax))
+            {
+                priv->station_dax = dax != 0;
+            }
         }
     }
 
@@ -1462,6 +1813,10 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         const char *v;
 
         smartsdr_props_absorb(priv, SMARTSDR_OBJ_INTERLOCK, s);
+        if (smartsdr_status_find(s, "state") != NULL)
+        {
+            priv->tx_status_seen = 1;
+        }
         v = smartsdr_status_find(s, "tx_client_handle");
         if (v != NULL)
         {
@@ -1517,7 +1872,8 @@ static int smartsdr_parse_S(RIG *rig, char *s)
     }
 
     smartsdr_slice_props_absorb(priv, (int)slice, s);
-    if ((priv->own_slice && !priv->own_slice_bound) || slice != priv->slicenum)
+    if ((priv->own_slice && !priv->own_slice_bound) || slice != priv->slicenum
+            || (priv->attached_handle != 0U && !smartsdr_main_slice_bound(priv)))
     {
         goto mirror_cache;
     }
@@ -1606,6 +1962,9 @@ static int smartsdr_reestablish(RIG *rig)
     hamlib_port_t *rp = RIGPORT(rig);
     int retval;
 
+    /* Before the slices of the old session are forgotten. */
+    smartsdr_note_left_behind(rig, priv->session_lost_ms);
+
     /* The reader must not be looking at a descriptor that is about to be
      * closed and reused, so it is stopped for the swap and started again on
      * the new socket rather than made to tolerate one changing under it. */
@@ -1657,7 +2016,7 @@ static int smartsdr_reestablish(RIG *rig)
         return retval;
     }
 
-    if (priv->own_slice)
+    if (priv->own_slice || priv->attached_handle != 0U)
     {
         char resp[SMARTSDR_RESP_LEN];
 
