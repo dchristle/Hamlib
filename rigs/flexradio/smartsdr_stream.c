@@ -1630,6 +1630,37 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
     return RIG_OK;
 }
 
+/* Subscription replies can precede the station's first transmit status. */
+static int wait_for_station_dax(struct smartsdr_priv_data *priv)
+{
+    int64_t deadline = smartsdr_now_ms() + 1000;
+
+    for (;;)
+    {
+        int ready;
+
+        smartsdr_state_lock(priv);
+        ready = !priv->attached_handle || priv->station_dax_seen;
+        smartsdr_state_unlock(priv);
+        if (priv->session_lost)
+        {
+            return -RIG_EIO;
+        }
+        if (ready)
+        {
+            return RIG_OK;
+        }
+        if (smartsdr_now_ms() >= deadline)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: no DAX switch status from SmartSDR\n",
+                      __func__);
+            return -RIG_ENAVAIL;
+        }
+        hl_usleep(20 * 1000);
+    }
+}
+
+
 static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -1658,6 +1689,11 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
         if (occupied)
         {
             return -RIG_EINVAL;
+        }
+        retval = wait_for_station_dax(priv);
+        if (retval != RIG_OK)
+        {
+            return retval;
         }
     }
 

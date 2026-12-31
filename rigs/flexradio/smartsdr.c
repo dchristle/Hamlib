@@ -520,6 +520,9 @@ int smartsdr_close(RIG *rig)
         priv->attached_keyed = 0;
         smartsdr_state_unlock(priv);
         smartsdr_clear_pending_key(rig);
+    }
+    if (!priv->session_lost)
+    {
         smartsdr_restore_station_dax(rig);
     }
 

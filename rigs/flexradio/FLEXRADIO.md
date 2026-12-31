@@ -567,6 +567,11 @@ Hamlib keeps retrying. Close and reopen the rig to select a different station.
 A general SmartSDR rig opened as an independent station stays independent on
 reconnect.
 
+Opening an attached TX audio stream waits up to one second for SmartSDR's
+DAX switch status. Without it, the open returns `-RIG_ENAVAIL` and leaves
+DAX unchanged. After a disconnect, recovery also restores the saved switch
+setting for the same station.
+
 For two minutes after losing a connection, another open in the same process
 can release a transmission and remove a split slice Hamlib created. Recovery
 checks the station, slice number and letter. If the radio does not identify

@@ -979,6 +979,7 @@ struct left_behind
     char client_id[40];
     char keyed_letter;
     char split_letter;
+    uint8_t restore_dax;
     int keyed_slice;        /* slice the station was keyed on, else -1 */
     int split_slice;        /* split slice created there, else -1 */
     double split_hz;
@@ -1002,6 +1003,7 @@ void smartsdr_note_left_behind(RIG *rig, int64_t when_ms)
     smartsdr_state_lock(priv);
     note.when_ms = priv->left_behind_ms ? priv->left_behind_ms : when_ms;
     note.station = priv->attached_handle;
+    note.restore_dax = priv->restore_station_dax;
     memcpy(note.client_id, priv->station_id, sizeof(note.client_id));
     note.keyed_slice = priv->attached_keyed ? priv->key_target.slice : -1;
     note.keyed_letter = priv->key_target.letter;
@@ -1021,7 +1023,8 @@ static void save_note(struct left_behind note)
 {
     int i, slot = 0;
 
-    if (note.station == 0U || (note.keyed_slice < 0 && note.split_slice < 0))
+    if (note.station == 0U || (note.keyed_slice < 0 && note.split_slice < 0
+                                && note.restore_dax == SMARTSDR_DAX_KEEP))
     {
         return;
     }
@@ -1151,7 +1154,8 @@ static void undo_left_behind(RIG *rig)
     {
         int keyed, slice = note.split_slice;
 
-        if (note.keyed_slice >= 0 && !wait_for_tx_status(priv))
+        if ((note.keyed_slice >= 0 || note.restore_dax == SMARTSDR_DAX_OFF)
+                && !wait_for_tx_status(priv))
         {
             /* Never unkey asynchronously on a later, possibly unrelated MOX. */
             save_note(note);
@@ -1160,6 +1164,7 @@ static void undo_left_behind(RIG *rig)
 
         smartsdr_state_lock(priv);
         priv->left_behind_ms = note.when_ms;
+        priv->restore_station_dax = note.restore_dax;
         keyed = note.keyed_slice >= 0
                 && strcmp(priv->props[SMARTSDR_P_STATE].sval, "TRANSMITTING") == 0
                 && priv->interlock_tx_client_handle_seen
@@ -1198,7 +1203,9 @@ static void undo_left_behind(RIG *rig)
             smartsdr_state_unlock(priv);
         }
 
-        if (remove_owned_slice(rig, &priv->split_created_slice) != RIG_OK)
+        smartsdr_restore_station_dax(rig);
+        if (remove_owned_slice(rig, &priv->split_created_slice) != RIG_OK
+                || priv->restore_station_dax != SMARTSDR_DAX_KEEP)
         {
             return;
         }

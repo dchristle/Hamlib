@@ -1794,9 +1794,105 @@ static rig_stream_t *open_tx_stream(RIG *rig, int expected)
     cfg->format = RIG_STREAM_FORMAT_PCM_F32;
     cfg->sample_rate = 24000;
     cfg->channels = 2;
-    TEST_CHECK((rig_stream_open(rig, cfg, &tx) == RIG_OK) == expected);
+    TEST_CHECK(rig_stream_open(rig, cfg, &tx) == expected);
     rig_stream_config_free(cfg);
     return tx;
+}
+
+
+static void test_attached_tx_needs_current_dax_status(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    int64_t started;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_close(rig) == RIG_OK);
+
+    /* The old session's OFF value cannot stand in for the new report. */
+    set_station(&m, STATION_A "tx=1", NULL, "interlock state=READY");
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    started = smartsdr_now_ms();
+    TEST_CHECK(open_tx_stream(rig, -RIG_ENAVAIL) == NULL);
+    TEST_CHECK(smartsdr_now_ms() - started >= 1000);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "stream create"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax="));
+
+    smartsdr_mock_push_status(&m, "transmit dax=1");
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    close_on_mock(rig, &m);
+}
+
+
+static void test_attached_dax_recovery(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1")
+                == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    set_station(&m, STATION_A "tx=1", "transmit dax=1", ON_THE_AIR STATION);
+    smartsdr_mock_on_cmd_status(&m, "xmit 0", "interlock state=READY", 0, 0);
+    smartsdr_mock_forget(&m);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "transmit set dax=0", 1, 8000) == 1);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "xmit 0", "transmit set dax=0"));
+    rig_stream_close(rig, tx);
+    rig_close(rig);
+    rig_cleanup(rig);
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=0") == 1);
+
+    /* A stream alone can leave work for a fresh RIG without a PTT or split. */
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
+    rig = open_attached(&m);
+    TEST_ASSERT(open_tx_stream(rig, RIG_OK) != NULL);
+    lose_connection(&m, rig, 0);
+    set_station(&m, STATION_A "tx=1", "transmit dax=1", "interlock state=READY");
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_saw(&m, "transmit set dax=0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit "));
+    close_on_mock(rig, &m);
+}
+
+
+static void test_attached_dax_retry_on_close(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
+    rig = open_attached(&m);
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    smartsdr_mock_fail(&m, "transmit set dax=0", "50000001");
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_fail(&m, NULL, NULL);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "transmit set dax=0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit "));
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
 }
 
 
@@ -1812,7 +1908,7 @@ static void test_attached_audio_source(void)
     smartsdr_mock_on_cmd_status(&m, "sub slice all", "transmit dax=1", 0, 0);
     rig = open_attached(&m);
     smartsdr_mock_forget(&m);
-    tx = open_tx_stream(rig, 1);
+    tx = open_tx_stream(rig, RIG_OK);
     TEST_CHECK(smartsdr_mock_saw_before(&m, "stream set", "transmit set dax=1"));
     TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
     rig_stream_close(rig, tx);
@@ -1821,14 +1917,14 @@ static void test_attached_audio_source(void)
     /* Keyed, the switch has to go off and on for the radio to follow. */
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
     smartsdr_mock_forget(&m);
-    tx = open_tx_stream(rig, 1);
+    tx = open_tx_stream(rig, RIG_OK);
     TEST_CHECK(smartsdr_mock_saw_before(&m, "transmit set dax=0", "transmit set dax=1"));
     rig_stream_close(rig, tx);
 
     /* If it does not go on again, the microphone is on the air: keep trying. */
     smartsdr_mock_fail(&m, "transmit set dax=1", "50000001");
     smartsdr_mock_forget(&m);
-    (void)open_tx_stream(rig, 0);
+    (void)open_tx_stream(rig, -RIG_ERJCTED);
     TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=1") == 2);
     smartsdr_mock_fail(&m, NULL, NULL);
     smartsdr_mock_forget(&m);
@@ -1842,7 +1938,7 @@ static void test_attached_audio_source(void)
     rig = open_attached(&m);
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
     smartsdr_mock_forget(&m);
-    tx = open_tx_stream(rig, 1);
+    tx = open_tx_stream(rig, RIG_OK);
     rig_stream_close(rig, tx);
     TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
 
@@ -1850,7 +1946,7 @@ static void test_attached_audio_source(void)
     smartsdr_mock_push_status(&m, "transmit dax=1");
     TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
     TEST_ASSERT(priv_of(rig)->station_dax);
-    tx = open_tx_stream(rig, 1);
+    tx = open_tx_stream(rig, RIG_OK);
     rig_stream_close(rig, tx);
     smartsdr_mock_forget(&m);
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
@@ -1862,7 +1958,7 @@ static void test_attached_audio_source(void)
     TEST_ASSERT(!priv_of(rig)->station_dax);
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
     smartsdr_mock_forget(&m);
-    tx = open_tx_stream(rig, 1);
+    tx = open_tx_stream(rig, RIG_OK);
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
     TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
     rig_stream_close(rig, tx);
@@ -2165,6 +2261,9 @@ TEST_LIST =
     { "keyed_split_survives_route_change", test_keyed_split_survives_route_change },
     { "split_slice_left_behind", test_split_slice_left_behind },
     { "station_left_keyed_after_automatic_reconnect", test_station_left_keyed_after_automatic_reconnect },
+    { "attached_tx_needs_current_dax_status", test_attached_tx_needs_current_dax_status },
+    { "attached_dax_recovery", test_attached_dax_recovery },
+    { "attached_dax_retry_on_close", test_attached_dax_retry_on_close },
     { "attached_audio_source", test_attached_audio_source },
     { "models_and_smartsdr", test_models_and_smartsdr },
     { "attached_ptt_readback", test_attached_ptt_readback },

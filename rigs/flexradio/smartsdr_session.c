@@ -413,6 +413,9 @@ int smartsdr_control_start(RIG *rig)
     memset(priv->dax_handles, 0, sizeof(priv->dax_handles));
     priv->attached_handle = 0U;
     priv->attached_keyed = 0;
+    priv->station_dax_seen = 0;
+    priv->station_dax = 0;
+    priv->restore_station_dax = SMARTSDR_DAX_KEEP;
     priv->left_behind_ms = 0;
     priv->slice_pan_id = 0U;
     priv->slice_waterfall_id = 0U;
@@ -1820,8 +1823,10 @@ static int smartsdr_parse_S(RIG *rig, char *s)
 
             smartsdr_props_absorb(priv, SMARTSDR_OBJ_TRANSMIT, s);
 
-            if (smartsdr_status_as_long(smartsdr_status_find(s, "dax"), &dax))
+            if (smartsdr_status_as_long(smartsdr_status_find(s, "dax"), &dax)
+                    && (dax == 0 || dax == 1))
             {
+                priv->station_dax_seen = 1;
                 priv->station_dax = dax != 0;
             }
         }
