@@ -277,7 +277,13 @@ int smartsdr_init(RIG *rig)
 
     pthread_mutex_init(&priv->tcp_mutex, NULL);
     pthread_mutex_init(&priv->stream_lock, NULL);
-    pthread_mutex_init(&priv->stream_session_mutex, NULL);
+    /* Burst PTT pins its stream's session before entering rig_set_ptt(),
+     * which also serializes direct PTT calls with TX stream setup. */
+    pthread_mutexattr_t session_attr;
+    pthread_mutexattr_init(&session_attr);
+    pthread_mutexattr_settype(&session_attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&priv->stream_session_mutex, &session_attr);
+    pthread_mutexattr_destroy(&session_attr);
     pthread_mutex_init(&priv->state_lock, NULL);
     pthread_mutex_init(&priv->reply_lock, NULL);
     pthread_cond_init(&priv->reply_cond, NULL);
@@ -347,17 +353,6 @@ static int smartsdr_open_session(RIG *rig)
     hamlib_port_t *rp = RIGPORT(rig);
     char resp[SMARTSDR_RESP_LEN];
     int saved_timeout = rp->timeout;
-
-    /* A new session starts healthy with no DAX routing of its own. */
-    priv->session_lost_reason = RIG_COMM_REASON_NONE;
-    priv->dax_tx_routed_slice = -1;
-    priv->interlock_tx_client_handle = 0U;
-    priv->interlock_tx_client_handle_seen = 0;
-    priv->tx_status_seen = 0;
-    priv->attached_keyed = 0;
-    priv->left_behind_ms = 0;
-    priv->attached_tx_stream = 0;
-    priv->restore_station_dax = SMARTSDR_DAX_KEEP;
 
     if (!priv->own_slice)
     {
@@ -468,6 +463,7 @@ int smartsdr_open(RIG *rig)
 
     priv->station_id[0] = '\0';
     priv->session_lost = 0;
+    priv->session_lost_reason = RIG_COMM_REASON_NONE;
 
     /* Nothing can be commanded until something is reading the answers. */
     retval = smartsdr_control_start(rig);
@@ -509,6 +505,8 @@ int smartsdr_close(RIG *rig)
     ENTERFUNC;
 
     smartsdr_session_stop_reconnect(rig);
+    smartsdr_session_stop_threads(rig);
+    pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_state_lock(priv);
     keyed = priv->attached_keyed && !priv->session_lost;
     smartsdr_state_unlock(priv);
@@ -526,6 +524,8 @@ int smartsdr_close(RIG *rig)
         smartsdr_restore_station_dax(rig);
     }
 
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+
     /* Metering and spectrum each hold a reference to the shared UDP socket. */
     smartsdr_meters_stop(rig);
     smartsdr_spectrum_stop(rig);
@@ -536,8 +536,6 @@ int smartsdr_close(RIG *rig)
     /* What a lost connection kept us from undoing is left to the next one. */
     smartsdr_note_left_behind(rig, priv->session_lost ? priv->session_lost_ms
                               : smartsdr_now_ms());
-
-    smartsdr_session_stop_threads(rig);
 
     /* Last, because everything above still commands the radio and needs its
      * replies delivered. */

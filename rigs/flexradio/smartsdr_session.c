@@ -413,6 +413,8 @@ int smartsdr_control_start(RIG *rig)
     memset(priv->dax_handles, 0, sizeof(priv->dax_handles));
     priv->attached_handle = 0U;
     priv->attached_keyed = 0;
+    priv->attached_tx_stream = 0;
+    priv->dax_wait_rx = 0;
     priv->station_dax_seen = 0;
     priv->station_dax = 0;
     priv->restore_station_dax = SMARTSDR_DAX_KEEP;
@@ -1131,7 +1133,22 @@ static void *smartsdr_keepalive(void *arg)
             for (slept = 0; slept < interval && priv->keepalive_running;
                     slept += SMARTSDR_KEEPALIVE_SLICE_MS)
             {
+                int restore;
+
                 hl_usleep(SMARTSDR_KEEPALIVE_SLICE_MS * 1000);
+                smartsdr_state_lock(priv);
+                restore = priv->dax_wait_rx && priv->tx_status_seen
+                          && (!strcmp(priv->props[SMARTSDR_P_STATE].sval, "READY")
+                              || !strcmp(priv->props[SMARTSDR_P_STATE].sval, "RECEIVE"));
+                smartsdr_state_unlock(priv);
+                if (restore && pthread_mutex_trylock(&priv->stream_session_mutex) == 0)
+                {
+                    if (!priv->session_lost && priv->keepalive_running)
+                    {
+                        smartsdr_restore_station_dax(rig);
+                    }
+                    pthread_mutex_unlock(&priv->stream_session_mutex);
+                }
             }
         }
 
@@ -1988,7 +2005,9 @@ static int smartsdr_reestablish(RIG *rig)
     int retval;
 
     /* Before the slices of the old session are forgotten. */
+    pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_note_left_behind(rig, priv->session_lost_ms);
+    pthread_mutex_unlock(&priv->stream_session_mutex);
 
     /* The reader must not be looking at a descriptor that is about to be
      * closed and reused, so it is stopped for the swap and started again on

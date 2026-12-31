@@ -570,7 +570,9 @@ reconnect.
 Opening an attached TX audio stream waits up to one second for SmartSDR's
 DAX switch status. Without it, the open returns `-RIG_ENAVAIL` and leaves
 DAX unchanged. After a disconnect, recovery also restores the saved switch
-setting for the same station.
+setting for the same station. If the operator keys with MOX while streaming,
+closing the stream defers switching DAX off until the radio reports receive.
+This avoids transmitting microphone audio while MOX is still on.
 
 For two minutes after losing a connection, another open in the same process
 can release a transmission and remove a split slice Hamlib created. Recovery

@@ -1068,7 +1068,9 @@ static void smartsdr_stream_cleanup_radio_locked(RIG *rig,
 
     if (!is_rx && priv->attached_tx_stream)
     {
+        smartsdr_state_lock(priv);
         priv->attached_tx_stream = 0;
+        smartsdr_state_unlock(priv);
 
         if (same_session)
         {
@@ -1576,6 +1578,7 @@ static int smartsdr_open_audio_stream(RIG *rig, struct smartsdr_priv_data *priv,
             /* Put back by smartsdr_restore_station_dax(). */
             priv->restore_station_dax = was_on ? SMARTSDR_DAX_ON
                                         : SMARTSDR_DAX_OFF;
+            priv->dax_wait_rx = 0;
             priv->attached_tx_stream = 1;
             smartsdr_state_unlock(priv);
 
@@ -2442,6 +2445,19 @@ static void smartsdr_absorb_meter_packet(struct smartsdr_priv_data *priv,
 
 
 
+/* A replacement stream may open before the radio echoes this change.
+ * Apply the reply in reader order so a later operator update wins. */
+static void accept_station_dax(void *arg)
+{
+    struct smartsdr_priv_data *priv = arg;
+
+    smartsdr_state_lock(priv);
+    priv->station_dax = priv->restore_station_dax == SMARTSDR_DAX_ON;
+    priv->restore_station_dax = SMARTSDR_DAX_KEEP;
+    smartsdr_state_unlock(priv);
+}
+
+
 /* Leaves the station's DAX switch as its operator had it. Called when the TX
  * stream closes and when the radio is unkeyed. Switching it off waits for
  * whichever comes last, as the radio would transmit the microphone; for the
@@ -2454,26 +2470,24 @@ void smartsdr_restore_station_dax(RIG *rig)
     smartsdr_state_lock(priv);
     dax = priv->restore_station_dax;
 
-    if (dax == SMARTSDR_DAX_OFF
-            && (priv->attached_keyed || priv->attached_tx_stream))
+    if (dax == SMARTSDR_DAX_OFF)
     {
-        dax = SMARTSDR_DAX_KEEP;
+        const char *state = priv->props[SMARTSDR_P_STATE].sval;
+        priv->dax_wait_rx = !priv->tx_status_seen
+                            || (strcmp(state, "READY") && strcmp(state, "RECEIVE"));
+        if (priv->attached_keyed || priv->attached_tx_stream || priv->dax_wait_rx)
+        {
+            dax = SMARTSDR_DAX_KEEP;
+        }
     }
 
     smartsdr_state_unlock(priv);
 
-    if (dax != SMARTSDR_DAX_KEEP
-            && smartsdr_transaction(rig, dax == SMARTSDR_DAX_ON
-                                    ? "transmit set dax=1"
-                                    : "transmit set dax=0") == RIG_OK)
+    if (dax != SMARTSDR_DAX_KEEP)
     {
-        smartsdr_state_lock(priv);
-        /* A stream opened meanwhile needs it done again when it closes. */
-        if (dax == SMARTSDR_DAX_ON || !priv->attached_tx_stream)
-        {
-            priv->restore_station_dax = SMARTSDR_DAX_KEEP;
-        }
-        smartsdr_state_unlock(priv);
+        char *cmd = dax == SMARTSDR_DAX_ON ? "transmit set dax=1"
+                    : "transmit set dax=0";
+        (void)smartsdr_transaction_on_success(rig, cmd, accept_station_dax, priv);
     }
 }
 

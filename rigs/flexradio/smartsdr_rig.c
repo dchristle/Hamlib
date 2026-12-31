@@ -497,7 +497,7 @@ int smartsdr_tx_prepare(RIG *rig)
 }
 
 
-int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
+static int set_ptt_locked(RIG *rig, ptt_t ptt)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct smartsdr_key_target target, previous;
@@ -567,6 +567,17 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     }
 
     RETURNFUNC(retval);
+}
+
+int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    int rc;
+
+    pthread_mutex_lock(&priv->stream_session_mutex);
+    rc = set_ptt_locked(rig, ptt);
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+    return rc;
 }
 
 int smartsdr_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)

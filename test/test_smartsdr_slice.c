@@ -27,6 +27,7 @@
 
 #include "acutest.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -1896,6 +1897,109 @@ static void test_attached_dax_retry_on_close(void)
 }
 
 
+static void test_attached_dax_waits_for_mox_release(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *tx;
+    char ping[] = "ping";
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", NULL);
+    rig = open_attached(&m);
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    TEST_ASSERT(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    smartsdr_mock_push_status(&m, "transmit dax=1");
+    smartsdr_mock_push_status(&m, ON_THE_AIR STATION);
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+
+    TEST_ASSERT(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream remove"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+
+    smartsdr_mock_push_status(&m, "interlock state=READY");
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "transmit set dax=0", 1, 5000) == 1);
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=0") == 1);
+    rig_cleanup(rig);
+    smartsdr_mock_stop(&m);
+}
+
+
+struct unkey_call
+{
+    RIG *rig;
+    int result;
+};
+
+static void *unkey_station(void *arg)
+{
+    struct unkey_call *call = arg;
+
+    call->result = rig_set_ptt(call->rig, RIG_VFO_CURR, RIG_PTT_OFF);
+    return NULL;
+}
+
+
+static void test_attached_dax_restore_excludes_replacement(void)
+{
+    struct smartsdr_mock m;
+    struct unkey_call call;
+    RIG *rig;
+    rig_stream_t *tx;
+    pthread_t thread;
+    pthread_mutex_t *session;
+    char ping[] = "ping";
+    int rc;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "timeout"), "10000")
+                == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(rig_stream_close(rig, tx) == RIG_OK);
+
+    smartsdr_mock_push_status(&m, "transmit dax=1");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_hold(&m, "transmit set dax=0");
+    call.rig = rig;
+    TEST_ASSERT(pthread_create(&thread, NULL, unkey_station, &call) == 0);
+    TEST_CHECK(smartsdr_mock_wait_held(&m, 5000));
+    /* The replacement stream must be excluded until the radio answers. */
+    session = &priv_of(rig)->stream_session_mutex;
+    rc = pthread_mutex_trylock(session);
+    if (rc == 0)
+    {
+        pthread_mutex_unlock(session);
+    }
+    smartsdr_mock_release(&m);
+    pthread_join(thread, NULL);
+    TEST_CHECK(rc == EBUSY);
+    TEST_ASSERT(call.result == RIG_OK);
+
+    tx = open_tx_stream(rig, RIG_OK);
+    TEST_ASSERT(tx != NULL);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "transmit set dax=0",
+                                        "transmit set dax=1"));
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=0") == 1);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_count(&m, "transmit set dax=0") == 2);
+    close_on_mock(rig, &m);
+}
+
+
 static void test_attached_audio_source(void)
 {
     struct smartsdr_mock m;
@@ -1934,7 +2038,7 @@ static void test_attached_audio_source(void)
     rig_cleanup(rig);
 
     /* The operator's DAX is off: off again, but not before the unkeying. */
-    set_station(&m, STATION_A "tx=1", NULL, "transmit dax=0");
+    set_station(&m, STATION_A "tx=1", "transmit dax=0", "interlock state=READY");
     rig = open_attached(&m);
     TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
     smartsdr_mock_forget(&m);
@@ -2264,6 +2368,8 @@ TEST_LIST =
     { "attached_tx_needs_current_dax_status", test_attached_tx_needs_current_dax_status },
     { "attached_dax_recovery", test_attached_dax_recovery },
     { "attached_dax_retry_on_close", test_attached_dax_retry_on_close },
+    { "attached_dax_waits_for_mox_release", test_attached_dax_waits_for_mox_release },
+    { "attached_dax_restore_excludes_replacement", test_attached_dax_restore_excludes_replacement },
     { "attached_audio_source", test_attached_audio_source },
     { "models_and_smartsdr", test_models_and_smartsdr },
     { "attached_ptt_readback", test_attached_ptt_readback },
