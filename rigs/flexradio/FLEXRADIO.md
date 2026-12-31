@@ -333,11 +333,14 @@ channel belong to the operator, and the backend changes neither. It opens the
 stream on the channel chosen for the panadapter in SmartSDR, and the stream's
 centre frequency follows the panadapter when the operator moves it, or when the
 radio does because the slice was tuned out of its view. If no channel is
-chosen, opening fails with `RIG_ECONF`. If SmartSDR closes the panadapter or
-its channel is changed, reads fail with `RIG_EIO`; if the slice has no
-panadapter, opening fails with `RIG_ENAVAIL`. The slice can be tuned outside
-the stream; the application has to check. `iq_center` is refused, and a value
-set before opening the rig is dropped.
+chosen, opening fails with `RIG_ECONF`. If the slice has no panadapter, or the
+slice, its panadapter or the channel changes during the opening, it fails with
+`RIG_ENAVAIL`. Reads fail with `RIG_EIO` once the slice or its panadapter is
+closed, the slice moves to another panadapter, or the channel is changed, also
+when it is switched off and on again. The application can then open a new
+stream. The slice can be tuned outside the stream; the application has to
+check. `iq_center` is refused, and a value set before opening the rig is
+dropped.
 
 ### Stream timestamps
 
@@ -542,7 +545,7 @@ slice's own panadapter and creates one when the slice has none, so the log
 shows either the pan it found or a `display pan create`. When it works for a
 running SmartSDR it creates none: `RIG_ECONF` means that no DAX IQ channel is
 chosen for the panadapter in SmartSDR, `RIG_ENAVAIL` that the slice has no
-panadapter. See §6.
+panadapter or that something changed while the stream was being opened. See §6.
 
 **The radio drops the connection after ~15 s.** SmartSDR disconnects clients
 that stop pinging. The backend runs a keepalive thread; if it cannot start,

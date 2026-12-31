@@ -1605,7 +1605,15 @@ static void smartsdr_record_pan(struct smartsdr_priv_data *priv, uint32_t id,
 
     if (p != NULL)
     {
-        pan->daxiq_channel = (int)strtol(p + 15, NULL, 10);
+        int channel = (int)strtol(p + 15, NULL, 10);
+
+        /* Off and on again ends the I/Q too, and so does a panadapter that got
+         * the id of a removed one, so the value alone does not tell. */
+        if (channel != pan->daxiq_channel)
+        {
+            pan->daxiq_channel = channel;
+            pan->revision = ++priv->pan_revision;
+        }
     }
 
     p = strstr(rest, " center=");

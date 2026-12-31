@@ -2424,6 +2424,8 @@ static rig_stream_t *open_iq_stream(RIG *rig, int *rc)
 
 
 #define STATION_PAN "display pan 0x40000000 client_handle=" STATION " "
+#define IQ_STREAM   0x84000001U
+#define PCC_IQ_48K  0x02E4
 #define OTHER_PAN   "display pan 0x40000002 client_handle=" OTHER_STATION \
                     " center=7.100000 bandwidth=0.200000 daxiq_channel=1"
 
@@ -2493,6 +2495,43 @@ static void test_attached_iq_changes_nothing_in_smartsdr(void)
 }
 
 
+/* The stream still delivers. The dispatcher looks at the panadapter before it
+ * waits for a packet, so only the second one shows that it kept the stream. */
+static int iq_arrives(struct smartsdr_mock *m, RIG *rig, rig_stream_t *iq)
+{
+    static char buf[65536];
+    int packet, i;
+
+    if (!smartsdr_mock_wait_udp(m, 2000))
+    {
+        return 0;
+    }
+
+    for (packet = 0; packet < 2; packet++)
+    {
+        size_t got = 0;
+
+        smartsdr_mock_send_samples(m, IQ_STREAM, PCC_IQ_48K, (uint8_t)packet, 256);
+
+        for (i = 0; i < 100 && got == 0; i++)
+        {
+            if (rig_stream_read(rig, iq, buf, sizeof(buf), &got, 20, NULL)
+                    != RIG_OK)
+            {
+                got = 0;
+            }
+        }
+
+        if (got == 0)
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
 static void test_attached_iq_fails_when_smartsdr_ends_it(void)
 {
     static const char *const ends[] =
@@ -2506,6 +2545,7 @@ static void test_attached_iq_fails_when_smartsdr_ends_it(void)
         /* another station got the number while the stream was running */
         "slice 0 client_handle=" OTHER_STATION " in_use=1 pan=0x40000000",
     };
+    char ping[] = "ping";
     size_t n;
 
     for (n = 0; n < sizeof(ends) / sizeof(ends[0]); n++)
@@ -2530,7 +2570,8 @@ static void test_attached_iq_fails_when_smartsdr_ends_it(void)
             /* Another panadapter, and moving this one, do not end it. */
             smartsdr_mock_push_status(&m, "display pan 0x40000002 removed");
             smartsdr_mock_push_status(&m, "display pan 0x40000000 center=14.090000");
-            usleep(300 * 1000);
+            TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+            TEST_CHECK(iq_arrives(&m, rig, iq));
             TEST_CHECK(!stream_is_failed(iq));
         }
 
@@ -2547,6 +2588,166 @@ static void test_attached_iq_fails_when_smartsdr_ends_it(void)
         TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000001"));
         close_on_mock(rig, &m);
     }
+}
+
+
+/* A change that is undone before the dispatcher looks still ended the I/Q. */
+static void test_attached_iq_notices_a_change_that_was_undone(void)
+{
+    static const char *const changes[][2] =
+    {
+        { "display pan 0x40000000 daxiq_channel=0",
+          "display pan 0x40000000 daxiq_channel=2" },
+        { "display pan 0x40000000 removed",
+          STATION_PAN "center=14.080000 bandwidth=0.200000 daxiq_channel=2" },
+    };
+    size_t n;
+
+    for (n = 0; n < sizeof(changes) / sizeof(changes[0]); n++)
+    {
+        struct smartsdr_mock m;
+        RIG *rig;
+        rig_stream_t *iq;
+        char ping[] = "ping";
+        int rc, i;
+
+        TEST_CASE(changes[n][0]);
+        start_station(&m);
+        set_station(&m, STATION_A "tx=1 pan=0x40000000", NULL, NULL);
+        smartsdr_mock_on_cmd_status(&m, "sub pan all", STATION_PAN
+                                    "center=14.080000 bandwidth=0.200000 "
+                                    "daxiq_channel=2", 0, 0);
+        rig = open_attached(&m);
+        iq = open_iq_stream(rig, &rc);
+        TEST_ASSERT(iq != NULL);
+
+        /* The same channel reported again is no change. */
+        smartsdr_mock_push_status(&m, changes[n][1]);
+        TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+        TEST_CHECK(iq_arrives(&m, rig, iq));
+        TEST_CHECK(!stream_is_failed(iq));
+
+        /* The lock keeps the dispatcher from looking in between. */
+        pthread_mutex_lock(&priv_of(rig)->stream_lock);
+        smartsdr_mock_push_status(&m, changes[n][0]);
+        smartsdr_mock_push_status(&m, changes[n][1]);
+        rc = smartsdr_transaction(rig, ping);
+        pthread_mutex_unlock(&priv_of(rig)->stream_lock);
+        TEST_ASSERT(rc == RIG_OK);
+
+        for (i = 0; i < 300 && !stream_is_failed(iq); i++)
+        {
+            usleep(10 * 1000);
+        }
+
+        TEST_CHECK(stream_is_failed(iq));
+        TEST_CHECK(rig_stream_close(rig, iq) == RIG_OK);
+
+        /* A new stream works. */
+        iq = open_iq_stream(rig, &rc);
+        TEST_ASSERT(iq != NULL);
+        TEST_CHECK(iq_arrives(&m, rig, iq));
+        rig_stream_close(rig, iq);
+        close_on_mock(rig, &m);
+    }
+}
+
+
+/* The operator changes the channel while the stream is being opened: before it
+ * is created, and after that. */
+static void test_attached_iq_notices_a_change_while_opening(void)
+{
+    static const char *const when[] = { "client udpport", "stream set 0x" };
+    size_t n;
+
+    for (n = 0; n < sizeof(when) / sizeof(when[0]); n++)
+    {
+        struct smartsdr_mock m;
+        RIG *rig;
+        rig_stream_t *iq;
+        int rc;
+
+        TEST_CASE(when[n]);
+        start_station(&m);
+        set_station(&m, STATION_A "tx=1 pan=0x40000000", NULL, NULL);
+        smartsdr_mock_on_cmd_status(&m, "sub pan all", STATION_PAN
+                                    "center=14.080000 bandwidth=0.200000 "
+                                    "daxiq_channel=2", 0, 0);
+        rig = open_attached(&m);
+        smartsdr_mock_forget(&m);
+        smartsdr_mock_on_cmd_status(&m, when[n],
+                                    "display pan 0x40000000 daxiq_channel=4", 0, 0);
+        TEST_CHECK(open_iq_stream(rig, &rc) == NULL);
+        TEST_CHECK(rc == -RIG_ENAVAIL);
+        TEST_MSG("got %d", rc);
+        /* What was created is removed again. */
+        TEST_CHECK(smartsdr_mock_saw(&m, "stream create") == (n == 1));
+        TEST_CHECK(smartsdr_mock_saw(&m, "stream remove 0x84000001") == (n == 1));
+
+        /* The next try takes the new channel. */
+        smartsdr_mock_clear_cmd_status(&m);
+        smartsdr_mock_forget(&m);
+        iq = open_iq_stream(rig, &rc);
+        TEST_ASSERT(iq != NULL);
+        TEST_CHECK(smartsdr_mock_saw(&m, "stream create type=dax_iq daxiq_channel=4"));
+        rig_stream_close(rig, iq);
+        close_on_mock(rig, &m);
+    }
+}
+
+
+/* Slice A is closed and a new one opened on another panadapter, and the radio
+ * tells its panadapter before its letter. The old panadapter is still there. */
+static void check_reopened_slice(const char *while_opening, double center_hz)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    rig_stream_t *iq;
+    char ping[] = "ping";
+    int rc;
+
+    TEST_CASE(while_opening ? while_opening : "nothing while opening");
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1 pan=0x40000000", NULL, NULL);
+    smartsdr_mock_on_cmd_status(&m, "sub pan all", STATION_PAN
+                                "center=14.080000 bandwidth=0.200000 "
+                                "daxiq_channel=2", 0, 0);
+    smartsdr_mock_on_cmd_status(&m, "sub pan all", "display pan 0x40000004 "
+                                "client_handle=" STATION " center=7.080000 "
+                                "bandwidth=0.200000 daxiq_channel=3", 0, 0);
+    rig = open_attached(&m);
+    smartsdr_mock_push_status(&m, "slice 0 in_use=0");
+    smartsdr_mock_push_status(&m, "slice 0 in_use=1 RF_frequency=7.074000 "
+                              "client_handle=" STATION " pan=0x40000004");
+    smartsdr_mock_push_status(&m, "slice 0 index_letter=A");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    smartsdr_mock_forget(&m);
+
+    if (while_opening)
+    {
+        smartsdr_mock_on_cmd_status(&m, "stream create", while_opening, 0, 0);
+    }
+
+    iq = open_iq_stream(rig, &rc);
+    TEST_ASSERT(iq != NULL);
+    TEST_CHECK(smartsdr_mock_saw(&m, "stream create type=dax_iq daxiq_channel=3"));
+    TEST_CHECK(iq->center_freq == center_hz);
+    TEST_MSG("center %.0f, expected %.0f", (double)iq->center_freq, center_hz);
+    TEST_CHECK(iq_arrives(&m, rig, iq));
+    TEST_CHECK(!stream_is_failed(iq));
+    TEST_CHECK(iq->center_freq == center_hz);
+    rig_stream_close(rig, iq);
+    close_on_mock(rig, &m);
+}
+
+
+static void test_attached_iq_uses_the_panadapter_of_the_reopened_slice(void)
+{
+    check_reopened_slice(NULL, 7080000.0);
+    /* the old panadapter is moved, the new one is, the slice is reported again */
+    check_reopened_slice("display pan 0x40000000 center=14.200000", 7080000.0);
+    check_reopened_slice("display pan 0x40000004 center=7.100000", 7100000.0);
+    check_reopened_slice("slice 0 pan=0x40000004", 7080000.0);
 }
 
 
@@ -2653,6 +2854,9 @@ TEST_LIST =
     { "attached_iq_never_uses_another_stations_panadapter", test_attached_iq_never_uses_another_stations_panadapter },
     { "attached_iq_changes_nothing_in_smartsdr", test_attached_iq_changes_nothing_in_smartsdr },
     { "attached_iq_fails_when_smartsdr_ends_it", test_attached_iq_fails_when_smartsdr_ends_it },
+    { "attached_iq_notices_a_change_that_was_undone", test_attached_iq_notices_a_change_that_was_undone },
+    { "attached_iq_notices_a_change_while_opening", test_attached_iq_notices_a_change_while_opening },
+    { "attached_iq_uses_the_panadapter_of_the_reopened_slice", test_attached_iq_uses_the_panadapter_of_the_reopened_slice },
     { "attached_iq_needs_a_channel_chosen_in_smartsdr", test_attached_iq_needs_a_channel_chosen_in_smartsdr },
     { "station_choice", test_station_choice },
     { "station_elsewhere_reopened", test_station_elsewhere_reopened },

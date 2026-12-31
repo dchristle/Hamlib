@@ -978,11 +978,70 @@ static int smartsdr_stream_slice_valid(const struct smartsdr_priv_data *priv,
 
     return 1;
 }
+
+
+/* An attached rig uses a slice it did not create, and slice numbers are per
+ * radio and reused: after its slice is closed, the number can be another
+ * station's. Called with state_lock held. */
+static int smartsdr_station_slice_valid(const struct smartsdr_priv_data *priv,
+                                        const struct smartsdr_stream_state *ss)
+{
+    return smartsdr_stream_slice_valid(priv, ss)
+           && !smartsdr_slice_owned_by_other(priv, ss->slice_num)
+           && priv->slices[ss->slice_num].incarnation == ss->slice_incarnation;
+}
+
+
+/* The panadapter an attached rig's slice is on, or NULL. slice_pan_id is not
+ * used: it follows the slice only once the station's letter is known, so after
+ * the slice was closed and opened again it can still name the old panadapter.
+ * Called with state_lock held. */
+static const struct smartsdr_pan_info *smartsdr_station_pan(
+    const struct smartsdr_priv_data *priv, int slice)
+{
+    uint32_t id = priv->slices[slice].pan_id;
+    int i;
+
+    for (i = 0; i < SMARTSDR_MAX_SLICES && id != 0U; i++)
+    {
+        if (priv->pans[i].id == id)
+        {
+            return &priv->pans[i];
+        }
+    }
+
+    return NULL;
+}
+
+
+/* The slice is still the one the stream was opened for, on the same panadapter,
+ * whose DAX IQ channel was not touched since. Called with state_lock held. */
+static int smartsdr_station_iq_valid(const struct smartsdr_priv_data *priv,
+                                     const struct smartsdr_stream_state *ss)
+{
+    const struct smartsdr_pan_info *pan;
+
+    if (!smartsdr_station_slice_valid(priv, ss))
+    {
+        return 0;
+    }
+
+    pan = smartsdr_station_pan(priv, ss->slice_num);
+    return pan != NULL && pan->id == ss->pan_id
+           && pan->revision == ss->pan_revision;
+}
+
+
 /* Verify this stream still owns the slice (and, once a borrowed pan has been
  * chosen, that the slice still sits on that pan). Called with state_lock held. */
 static int smartsdr_stream_binding_valid(const struct smartsdr_priv_data *priv,
                                          const struct smartsdr_stream_state *ss)
 {
+    if (ss->pan_revision != 0U)
+    {
+        return smartsdr_station_iq_valid(priv, ss);
+    }
+
     if (!smartsdr_stream_slice_valid(priv, ss))
     {
         return 0;
@@ -1101,6 +1160,7 @@ static void smartsdr_stream_cleanup_radio_locked(RIG *rig,
     ss->vita_stream_id = 0U;
     ss->pan_id = 0U;
     ss->pan_created_by_us = 0;
+    ss->pan_revision = 0U;
 }
 
 
@@ -1476,18 +1536,6 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
 }
 
 
-/* An attached rig uses a slice it did not create, and slice numbers are per
- * radio and reused: after its slice is closed, the number can be another
- * station's. Called with state_lock held. */
-static int smartsdr_station_slice_valid(const struct smartsdr_priv_data *priv,
-                                        const struct smartsdr_stream_state *ss)
-{
-    return smartsdr_stream_binding_valid(priv, ss)
-           && !smartsdr_slice_owned_by_other(priv, ss->slice_num)
-           && priv->slices[ss->slice_num].incarnation == ss->slice_incarnation;
-}
-
-
 /* Use the panadapter of the attached station's slice and the DAX IQ channel its
  * operator chose for it. Both belong to the operator, so neither is changed.
  * An application may try this every few seconds until a channel is chosen, so
@@ -1498,7 +1546,6 @@ static int smartsdr_use_station_pan(RIG *rig, struct smartsdr_priv_data *priv,
     const struct smartsdr_pan_info *pan = NULL;
     int channel = 0;
     int attempt;
-    int i;
 
     if (!priv->pan_iq)
     {
@@ -1527,17 +1574,18 @@ static int smartsdr_use_station_pan(RIG *rig, struct smartsdr_priv_data *priv,
             return -RIG_ENAVAIL;
         }
 
-        for (i = 0; i < SMARTSDR_MAX_SLICES && priv->slice_pan_id != 0U; i++)
+        pan = smartsdr_station_pan(priv, ss->slice_num);
+
+        if (pan != NULL && pan->center_hz > 0.0)
         {
-            if (priv->pans[i].id == priv->slice_pan_id
-                    && priv->pans[i].center_hz > 0.0)
-            {
-                pan = &priv->pans[i];
-                channel = pan->daxiq_channel;
-                ss->pan_id = pan->id;
-                priv->pan_center_hz = pan->center_hz;
-                break;
-            }
+            channel = pan->daxiq_channel;
+            ss->pan_id = pan->id;
+            ss->pan_revision = pan->revision;
+            priv->pan_center_hz = pan->center_hz;
+        }
+        else
+        {
+            pan = NULL;
         }
 
         smartsdr_state_unlock(priv);
@@ -1568,8 +1616,15 @@ static int smartsdr_open_iq_stream(RIG *rig, struct smartsdr_priv_data *priv,
     char cmd[128];
     int retval;
 
-    if (is_rx && priv->attached_handle != 0U)
+    if (is_rx && ss->pan_revision != 0U)
     {
+        /* The operator may have changed the channel or closed the panadapter
+         * while the UDP port was registered. */
+        if (!smartsdr_stream_snapshot_binding(priv, ss, NULL, NULL))
+        {
+            return -RIG_ENAVAIL;
+        }
+
         return smartsdr_iq_create_stream(rig, priv, ss);
     }
 
@@ -1924,6 +1979,15 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
                     slice_hz = (double)smartsdr_slice_freq(priv);
                     held_hz = priv->iq_held_center_hz;
                     own_untuned = (priv->own_slice && !priv->slice_user_tuned);
+
+                    if (ss->pan_revision != 0U)
+                    {
+                        /* Until iq_pan_id is set, status lines keep
+                         * pan_center_hz for slice_pan_id, which can be
+                         * another panadapter. */
+                        priv->pan_center_hz =
+                            smartsdr_station_pan(priv, ss->slice_num)->center_hz;
+                    }
                 }
                 retval = RIG_OK;
                 break;
@@ -3319,38 +3383,25 @@ void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv,
  * Fail the stream then, so the reader does not wait for samples. */
 static void smartsdr_check_station_iq(struct smartsdr_priv_data *priv)
 {
-    int i, p;
+    int i;
 
     pthread_mutex_lock(&priv->stream_lock);
 
     for (i = 0; i < SMARTSDR_MAX_RX_STREAMS; i++)
     {
         struct smartsdr_stream_state *ss = priv->rx_streams[i];
-        int alive = 0;
+        int alive;
 
-        if (!ss || !ss->running || !stream_type_is_iq(ss->stream->type))
+        if (!ss || !ss->running || ss->pan_revision == 0U)
         {
             continue;
         }
 
         smartsdr_state_lock(priv);
 
-        if (priv->session_lost || priv->session_gen != ss->session_gen)
-        {
-            alive = 1;          /* reported as a lost session */
-        }
-        else if (smartsdr_station_slice_valid(priv, ss))
-        {
-            for (p = 0; p < SMARTSDR_MAX_SLICES; p++)
-            {
-                if (priv->pans[p].id == ss->pan_id)
-                {
-                    alive = priv->pans[p].daxiq_channel == ss->dax_channel;
-                    break;
-                }
-            }
-        }
-
+        /* a lost session is reported as such */
+        alive = priv->session_lost || priv->session_gen != ss->session_gen
+                || smartsdr_station_iq_valid(priv, ss);
         smartsdr_state_unlock(priv);
 
         if (!alive)
@@ -3409,6 +3460,7 @@ static void *smartsdr_dispatch_thread(void *arg)
         socklen_t fromlen = sizeof(from);
         struct vita49_header hdr;
         struct smartsdr_stream_state *ss = NULL;
+        int attached;
         int nbytes;
         int i;
 
@@ -3417,7 +3469,11 @@ static void *smartsdr_dispatch_thread(void *arg)
             smartsdr_nat_nudge_if_due(rig, &last_nudge_s);
         }
 
-        if (priv->attached_handle != 0U)
+        smartsdr_state_lock(priv);
+        attached = priv->attached_handle != 0U;
+        smartsdr_state_unlock(priv);
+
+        if (attached)
         {
             smartsdr_check_station_iq(priv);
         }
