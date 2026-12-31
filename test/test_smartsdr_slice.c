@@ -1551,14 +1551,22 @@ static void lose_connection(struct smartsdr_mock *m, RIG *rig, int seconds_ago)
 }
 
 
+struct late_interlock
+{
+    struct smartsdr_mock *mock;
+    const char *line;
+};
+
 /* The real radio may say who transmits after the last answer of the login. */
 static void *tell_late(void *arg)
 {
-    struct smartsdr_mock *m = arg;
+    struct late_interlock *update = arg;
 
-    smartsdr_mock_wait_for(m, "version", 1, 5000);
-    usleep(200 * 1000);
-    smartsdr_mock_push_status(m, ON_THE_AIR STATION);
+    if (smartsdr_mock_wait_for(update->mock, "version", 1, 5000))
+    {
+        usleep(200 * 1000);
+        smartsdr_mock_push_status(update->mock, update->line);
+    }
     return NULL;
 }
 
@@ -1581,18 +1589,23 @@ static void test_station_left_keyed(void)
     static const struct
     {
         const char *name, *slice_a, *interlock;
-        int unkeyed, late, seconds_ago;
+        int unkeyed, seconds_ago;
+        const char *late;
     } cases[] =
     {
         { "still on the air",   STATION_A "tx=1", ON_THE_AIR STATION, 1 },
-        { "told late",          STATION_A "tx=1", ON_THE_AIR STATION, 1, 1 },
-        { "lost long ago",      STATION_A "tx=1", ON_THE_AIR STATION, 0, 0, 180 },
-        { "no transmitter named", STATION_A "tx=1", "interlock state=TRANSMITTING", 0 },
+        { "told late",          STATION_A "tx=1", NULL, 1, 0, ON_THE_AIR STATION },
+        { "handle late",        STATION_A "tx=1", "interlock state=TRANSMITTING",
+          1, 0, "interlock tx_client_handle=" STATION },
+        { "state late",         STATION_A "tx=1", "interlock tx_client_handle=" STATION,
+          1, 0, "interlock state=TRANSMITTING" },
+        { "lost long ago",      STATION_A "tx=1", ON_THE_AIR STATION, 0, 180 },
         { "receiving again",    STATION_A "tx=1", "interlock tx_client_handle=" STATION " state=READY", 0 },
         { "another station",    STATION_A "tx=1", ON_THE_AIR OTHER_STATION, 0 },
         { "on another slice",   STATION_A "tx=0", ON_THE_AIR STATION, 0 },
     };
     struct smartsdr_mock m;
+    struct late_interlock update = { &m, NULL };
     pthread_t teller;
     RIG *rig;
     size_t i;
@@ -1607,12 +1620,12 @@ static void test_station_left_keyed(void)
         TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
         lose_connection(&m, rig, cases[i].seconds_ago);
 
-        set_station(&m, cases[i].slice_a, NULL,
-                    cases[i].late ? NULL : cases[i].interlock);
+        set_station(&m, cases[i].slice_a, NULL, cases[i].interlock);
         smartsdr_mock_forget(&m);
         if (cases[i].late)
         {
-            TEST_ASSERT(pthread_create(&teller, NULL, tell_late, &m) == 0);
+            update.line = cases[i].late;
+            TEST_ASSERT(pthread_create(&teller, NULL, tell_late, &update) == 0);
         }
         not_told = 0;
         rig_set_debug_callback(count_not_told, NULL);
@@ -1639,6 +1652,72 @@ static void test_station_left_keyed(void)
 }
 
 
+static void test_unconfirmed_tx_retried_on_next_open(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    char ping[] = "ping";
+
+    start_station(&m);
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    lose_connection(&m, rig, 0);
+
+    set_station(&m, STATION_A "tx=1", NULL, "interlock state=TRANSMITTING");
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    smartsdr_mock_push_status(&m, "interlock tx_client_handle=" STATION);
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
+
+    set_station(&m, STATION_A "tx=1", NULL, ON_THE_AIR STATION);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+    rig_close(rig);
+    rig_cleanup(rig);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+    close_on_mock(rig, &m);
+}
+
+
+static void test_keyed_split_survives_route_change(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    hamlib_token_t split;
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", STATION_C "tx=0", NULL);
+    rig = rig_for_station(&m, "");
+    split = rig_token_lookup(rig, "split_slice");
+    TEST_ASSERT(rig_set_conf(rig, split, "C") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    TEST_ASSERT(smartsdr_mock_saw_before(&m, "slice set 5 tx=1", "xmit 1"));
+    TEST_ASSERT(rig_set_conf(rig, split, "") == RIG_OK);
+    lose_connection(&m, rig, 0);
+
+    set_station(&m, STATION_A "tx=0", STATION_C "tx=1", ON_THE_AIR STATION);
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_fail(&m, "xmit 0", "50000043");
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) != RIG_OK);
+    rig_cleanup(rig);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove"));
+    close_on_mock(rig, &m);
+}
+
+
 static void test_split_slice_left_behind(void)
 {
     static const struct
@@ -1648,6 +1727,9 @@ static void test_split_slice_left_behind(void)
     } cases[] =
     {
         { "as it was",  STATION_C "tx=1", 1 },
+        { "same frequency, different letter",
+                        "slice 5 in_use=1 RF_frequency=14.075000 client_handle="
+                        STATION " index_letter=B mode=DIGU tx=1", 0 },
         { "retuned",    "slice 5 in_use=1 RF_frequency=7.040000 client_handle="
                         STATION " index_letter=C mode=CW tx=1", 0 },
         { "another station's",
@@ -2079,6 +2161,8 @@ TEST_LIST =
     { "attached_split_off_leaves_the_transmitter", test_attached_split_off_leaves_the_transmitter },
     { "attached_refused_ptt", test_attached_refused_ptt },
     { "station_left_keyed", test_station_left_keyed },
+    { "unconfirmed_tx_retried_on_next_open", test_unconfirmed_tx_retried_on_next_open },
+    { "keyed_split_survives_route_change", test_keyed_split_survives_route_change },
     { "split_slice_left_behind", test_split_slice_left_behind },
     { "station_left_keyed_after_automatic_reconnect", test_station_left_keyed_after_automatic_reconnect },
     { "attached_audio_source", test_attached_audio_source },

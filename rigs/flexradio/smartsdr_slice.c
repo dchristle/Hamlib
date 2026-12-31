@@ -188,6 +188,13 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
     if (v && *v >= 'A' && *v <= 'H')
     {
         priv->slices[slicenum].letter = *v;
+        if (priv->attached_keyed && !priv->key_target.letter
+                && priv->key_target.slice == slicenum
+                && priv->key_target.generation == priv->session_gen
+                && priv->key_target.incarnation == priv->slices[slicenum].incarnation)
+        {
+            priv->key_target.letter = *v;
+        }
     }
 
     v = smartsdr_status_find(line, "pan");
@@ -969,6 +976,9 @@ struct left_behind
 {
     char radio[HAMLIB_FILPATHLEN];
     uint32_t station;       /* zero when the entry is free */
+    char client_id[40];
+    char keyed_letter;
+    char split_letter;
     int keyed_slice;        /* slice the station was keyed on, else -1 */
     int split_slice;        /* split slice created there, else -1 */
     double split_hz;
@@ -979,25 +989,37 @@ static struct left_behind left_behind[LEFT_BEHIND_MAX];
 static pthread_mutex_t left_behind_lock = PTHREAD_MUTEX_INITIALIZER;
 
 
+static void save_note(struct left_behind note);
+
 void smartsdr_note_left_behind(RIG *rig, int64_t when_ms)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     struct left_behind note;
-    int i, slot = 0;
 
     memset(&note, 0, sizeof(note));
     SNPRINTF(note.radio, sizeof(note.radio), "%s", RIGPORT(rig)->pathname);
 
     smartsdr_state_lock(priv);
-    note.when_ms = when_ms;
+    note.when_ms = priv->left_behind_ms ? priv->left_behind_ms : when_ms;
     note.station = priv->attached_handle;
-    note.keyed_slice = priv->attached_keyed ? smartsdr_ptt_slice(priv) : -1;
+    memcpy(note.client_id, priv->station_id, sizeof(note.client_id));
+    note.keyed_slice = priv->attached_keyed ? priv->key_target.slice : -1;
+    note.keyed_letter = priv->key_target.letter;
     note.split_slice = priv->split_created_slice;
     if (note.split_slice >= 0)
     {
         note.split_hz = priv->slices[note.split_slice].freq_hz;
+        note.split_letter = priv->slices[note.split_slice].letter;
     }
     smartsdr_state_unlock(priv);
+
+    save_note(note);
+}
+
+
+static void save_note(struct left_behind note)
+{
+    int i, slot = 0;
 
     if (note.station == 0U || (note.keyed_slice < 0 && note.split_slice < 0))
     {
@@ -1009,6 +1031,7 @@ void smartsdr_note_left_behind(RIG *rig, int64_t when_ms)
     {
         /* Every attempt to reconnect notes the same again. */
         if (left_behind[i].station == note.station
+                && strcmp(left_behind[i].client_id, note.client_id) == 0
                 && left_behind[i].keyed_slice == note.keyed_slice
                 && left_behind[i].split_slice == note.split_slice
                 && strcmp(left_behind[i].radio, note.radio) == 0)
@@ -1031,7 +1054,28 @@ void smartsdr_note_left_behind(RIG *rig, int64_t when_ms)
 }
 
 
-static int take_left_behind(const char *radio, uint32_t station,
+void smartsdr_clear_pending_key(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    int i;
+
+    smartsdr_state_lock(priv);
+    pthread_mutex_lock(&left_behind_lock);
+    for (i = 0; i < LEFT_BEHIND_MAX; i++)
+    {
+        if (left_behind[i].station == priv->attached_handle
+                && strcmp(left_behind[i].client_id, priv->station_id) == 0
+                && strcmp(left_behind[i].radio, RIGPORT(rig)->pathname) == 0)
+        {
+            left_behind[i].keyed_slice = -1;
+        }
+    }
+    pthread_mutex_unlock(&left_behind_lock);
+    smartsdr_state_unlock(priv);
+}
+
+
+static int take_left_behind(const char *radio, uint32_t station, const char *id,
                             struct left_behind *note)
 {
     int i, found = 0;
@@ -1040,6 +1084,7 @@ static int take_left_behind(const char *radio, uint32_t station,
     for (i = 0; i < LEFT_BEHIND_MAX && !found; i++)
     {
         if (left_behind[i].station == station
+                && strcmp(left_behind[i].client_id, id) == 0
                 && strcmp(left_behind[i].radio, radio) == 0)
         {
             *note = left_behind[i];
@@ -1054,7 +1099,7 @@ static int take_left_behind(const char *radio, uint32_t station,
 
 /* The radio tells a new client who transmits in its own time, which can be
  * after it has answered every subscription. */
-static void wait_for_tx_status(struct smartsdr_priv_data *priv)
+static int wait_for_tx_status(struct smartsdr_priv_data *priv)
 {
     int64_t deadline = smartsdr_now_ms() + TX_STATUS_WAIT_MS;
     int seen;
@@ -1062,7 +1107,12 @@ static void wait_for_tx_status(struct smartsdr_priv_data *priv)
     for (;;)
     {
         smartsdr_state_lock(priv);
-        seen = priv->tx_status_seen;
+        const char *state = priv->props[SMARTSDR_P_STATE].sval;
+        seen = priv->tx_status_seen
+               && (!strcmp(state, "READY") || !strcmp(state, "RECEIVE")
+                   || (!strcmp(state, "TRANSMITTING")
+                       && priv->interlock_tx_client_handle_seen
+                       && priv->interlock_tx_client_handle != 0U));
         smartsdr_state_unlock(priv);
 
         if (seen || smartsdr_now_ms() >= deadline)
@@ -1079,6 +1129,7 @@ static void wait_for_tx_status(struct smartsdr_priv_data *priv)
                   "transmits; a lost connection may have left it keyed\n",
                   __func__);
     }
+    return seen;
 }
 
 
@@ -1096,31 +1147,37 @@ static void undo_left_behind(RIG *rig)
     priv->attached_keyed = 0;
     smartsdr_state_unlock(priv);
 
-    while (take_left_behind(RIGPORT(rig)->pathname, station, &note))
+    while (take_left_behind(RIGPORT(rig)->pathname, station, priv->station_id, &note))
     {
         int keyed, slice = note.split_slice;
 
-        priv->left_behind_ms = note.when_ms;
-
-        if (note.keyed_slice >= 0)
+        if (note.keyed_slice >= 0 && !wait_for_tx_status(priv))
         {
-            wait_for_tx_status(priv);
+            /* Never unkey asynchronously on a later, possibly unrelated MOX. */
+            save_note(note);
+            return;
         }
 
         smartsdr_state_lock(priv);
+        priv->left_behind_ms = note.when_ms;
         keyed = note.keyed_slice >= 0
                 && strcmp(priv->props[SMARTSDR_P_STATE].sval, "TRANSMITTING") == 0
                 && priv->interlock_tx_client_handle_seen
                 && priv->interlock_tx_client_handle == station
+                && note.keyed_letter && priv->slices[note.keyed_slice].in_use
+                && priv->slices[note.keyed_slice].letter == note.keyed_letter
                 && priv->slices[note.keyed_slice].client_handle == station
                 && priv->slices[note.keyed_slice].tx_order != 0;
         if (keyed)
         {
             /* Until it is unkeyed, so that closing tries again. */
             priv->attached_keyed = 1;
+            priv->key_target.slice = note.keyed_slice;
+            priv->key_target.letter = note.keyed_letter;
         }
         if (slice >= 0 && priv->slices[slice].in_use
                 && priv->slices[slice].client_handle == station
+                && note.split_letter && priv->slices[slice].letter == note.split_letter
                 && priv->slices[slice].letter != priv->wanted_letter
                 && fabs(priv->slices[slice].freq_hz - note.split_hz) < 2.0)
         {
@@ -1141,7 +1198,11 @@ static void undo_left_behind(RIG *rig)
             smartsdr_state_unlock(priv);
         }
 
-        (void)remove_owned_slice(rig, &priv->split_created_slice);
+        if (remove_owned_slice(rig, &priv->split_created_slice) != RIG_OK)
+        {
+            return;
+        }
+        priv->left_behind_ms = 0;
     }
 }
 

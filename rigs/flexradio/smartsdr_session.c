@@ -412,6 +412,8 @@ int smartsdr_control_start(RIG *rig)
     memset(priv->local_handles, 0, sizeof(priv->local_handles));
     memset(priv->dax_handles, 0, sizeof(priv->dax_handles));
     priv->attached_handle = 0U;
+    priv->attached_keyed = 0;
+    priv->left_behind_ms = 0;
     priv->slice_pan_id = 0U;
     priv->slice_waterfall_id = 0U;
     priv->pan_waterfall_bind_pan_id = 0U;

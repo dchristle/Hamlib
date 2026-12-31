@@ -223,6 +223,14 @@ struct smartsdr_station
 #define SMARTSDR_RESP_LEN 256
 
 
+struct smartsdr_key_target
+{
+    int slice;
+    char letter;
+    uint64_t generation;
+    uint64_t incarnation;
+};
+
 /* Per-rig SmartSDR private data (stored in rig_state.priv). */
 struct smartsdr_priv_data
 {
@@ -241,6 +249,7 @@ struct smartsdr_priv_data
     uint32_t attached_handle;           /* station this rig works for, 0 = its own */
     char station_id[40];               /* GUI identity pinned until explicit reopen */
     uint8_t split_route_lost;          /* do not silently key Main after losing Sub */
+    struct smartsdr_key_target key_target;
     uint8_t attached_keyed;             /* keyed a station that outlives this client */
     uint8_t station_dax;                /* DAX is the transmit source, as reported */
     uint8_t restore_station_dax;        /* what to put back, SMARTSDR_DAX_* */

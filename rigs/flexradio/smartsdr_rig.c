@@ -371,7 +371,7 @@ static int tx_prepare_recheck_locked(const struct smartsdr_priv_data *priv,
  * transmitter to the slice that holds it still takes the radio some 80 ms,
  * and asking for it on every key started every burst that late. A scheduled
  * burst calls this ahead of its start. */
-int smartsdr_tx_prepare(RIG *rig)
+static int prepare_tx(RIG *rig, struct smartsdr_key_target *target)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[64];
@@ -426,6 +426,13 @@ int smartsdr_tx_prepare(RIG *rig)
         priv->dax_tx_routed_slice = -1;
     }
     tx_incarnation = priv->slices[tx_slice].incarnation;
+    if (target)
+    {
+        target->slice = tx_slice;
+        target->letter = priv->slices[tx_slice].letter;
+        target->generation = generation;
+        target->incarnation = tx_incarnation;
+    }
     holds_tx = smartsdr_slice_holds_tx(priv, tx_slice);
     smartsdr_state_unlock(priv);
 
@@ -484,9 +491,16 @@ int smartsdr_tx_prepare(RIG *rig)
 }
 
 
+int smartsdr_tx_prepare(RIG *rig)
+{
+    return prepare_tx(rig, NULL);
+}
+
+
 int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_key_target target, previous;
     uint8_t was_keyed;
     int retval;
     ENTERFUNC;
@@ -508,13 +522,14 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
             smartsdr_state_lock(priv);
             priv->attached_keyed = 0;
             smartsdr_state_unlock(priv);
+            smartsdr_clear_pending_key(rig);
             smartsdr_restore_station_dax(rig);
         }
 
         RETURNFUNC(retval);
     }
 
-    retval = smartsdr_tx_prepare(rig);
+    retval = prepare_tx(rig, &target);
 
     if (retval != RIG_OK)
     {
@@ -522,7 +537,16 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     }
 
     smartsdr_state_lock(priv);
+    retval = tx_prepare_recheck_locked(priv, target.generation, target.slice,
+                                       target.incarnation);
+    if (retval != RIG_OK || priv->session_lost)
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_ENAVAIL);
+    }
+    previous = priv->key_target;
     was_keyed = priv->attached_keyed;
+    priv->key_target = target;
     priv->attached_keyed = priv->attached_handle != 0U;
     smartsdr_state_unlock(priv);
 
@@ -534,7 +558,11 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
             || retval == -RIG_EINVAL)
     {
         smartsdr_state_lock(priv);
-        priv->attached_keyed = was_keyed;
+        if (priv->session_gen == target.generation)
+        {
+            priv->attached_keyed = was_keyed;
+            priv->key_target = previous;
+        }
         smartsdr_state_unlock(priv);
     }
 

@@ -87,6 +87,7 @@ extern void smartsdr_release_opened_slice(RIG *rig);
 
 /* Remember that the attached station is still keyed, or still has our split
  * slice, for the connection that comes next. */
+extern void smartsdr_clear_pending_key(RIG *rig);
 extern void smartsdr_note_left_behind(RIG *rig, int64_t when_ms);
 
 /* Split, expressed through whichever slice carries tx=1. */

@@ -567,6 +567,13 @@ Hamlib keeps retrying. Close and reopen the rig to select a different station.
 A general SmartSDR rig opened as an independent station stays independent on
 reconnect.
 
+For two minutes after losing a connection, another open in the same process
+can release a transmission and remove a split slice Hamlib created. Recovery
+checks the station, slice number and letter. If the radio does not identify
+the transmitter within a second, Hamlib warns and leaves TX alone. A later
+open can retry within the original two minutes. Check the transmitter
+directly after a connection loss.
+
 **Streams are not restored.** Their stream IDs died with the session and the
 radio has no memory of them, so an application must reopen any stream it had
 open — which is exactly why they are failed rather than silently stalled.
