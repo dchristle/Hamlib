@@ -80,6 +80,7 @@ struct smartsdr_stream_state
     int dax_channel;                    /* DAX channel (1-8) */
     uint32_t pan_id;                    /* Panadapter ID (DAXIQ only) */
     int pan_created_by_us;              /* 1 if we created the panadapter */
+    uint64_t pan_revision;              /* Its revision at open; 0 unless it is an attached station's */
     uint8_t vita_packet_count;          /* 4-bit TX sequence counter */
     uint8_t last_packet_count;          /* 4-bit VITA sequence, for gap detection */
     uint64_t last_timestamp_frac;       /* to see whether the radio's clock runs */
@@ -209,6 +210,7 @@ struct smartsdr_pan_info
     uint32_t id;            /* zero when the entry is free */
     int      daxiq_channel; /* DAX IQ channel chosen for it, 0 = none */
     double   center_hz;     /* zero until reported */
+    uint64_t revision;      /* new at every change of daxiq_channel */
 };
 
 /* A station (SmartSDR or another GUI client) that is connected to the radio. */
@@ -276,6 +278,7 @@ struct smartsdr_priv_data
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
     struct smartsdr_slice_info slices[SMARTSDR_MAX_SLICES];
     struct smartsdr_pan_info pans[SMARTSDR_MAX_SLICES]; /* at most one per slice */
+    uint64_t pan_revision;              /* last one given to an entry, never reused */
     int pans_asked;                     /* the radio was asked for them again */
     uint64_t tx_order;                  /* orders TX reports across partial slice status */
     int split_created_slice;            /* slice we created for split, else -1 */
