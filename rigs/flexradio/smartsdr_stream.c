@@ -735,6 +735,12 @@ static int smartsdr_apply_pan_center_locked(RIG *rig,
     int rc;
 
     smartsdr_state_lock(priv);
+    if (priv->attached_handle != 0U && !priv->session_lost)
+    {
+        /* The panadapter is the operator's: the stream follows it instead. */
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
     if (priv->session_lost || priv->iq_stream == NULL
             || priv->iq_pan_id == 0U || priv->iq_sample_rate <= 0
             || priv->iq_session_gen != priv->session_gen
@@ -880,6 +886,20 @@ int smartsdr_iq_apply_held_center(RIG *rig, double hz)
 
     pthread_mutex_lock(&priv->stream_session_mutex);
     smartsdr_state_lock(priv);
+    if (priv->attached_handle != 0U)
+    {
+        smartsdr_state_unlock(priv);
+        pthread_mutex_unlock(&priv->stream_session_mutex);
+
+        if (hz > 0.0)
+        {
+            rig_debug(RIG_DEBUG_WARN, "%s: the panadapter belongs to SmartSDR "
+                      "and is not moved\n", __func__);
+            return -RIG_ENAVAIL;
+        }
+
+        return RIG_OK;
+    }
     iq_open = (!priv->session_lost && smartsdr_main_slice_bound(priv)
                && priv->iq_pan_id != 0U
                && priv->iq_sample_rate > 0
@@ -1456,11 +1476,102 @@ static int smartsdr_iq_bind_to_pan(RIG *rig, struct smartsdr_priv_data *priv,
 }
 
 
+/* An attached rig uses a slice it did not create, and slice numbers are per
+ * radio and reused: after its slice is closed, the number can be another
+ * station's. Called with state_lock held. */
+static int smartsdr_station_slice_valid(const struct smartsdr_priv_data *priv,
+                                        const struct smartsdr_stream_state *ss)
+{
+    return smartsdr_stream_binding_valid(priv, ss)
+           && !smartsdr_slice_owned_by_other(priv, ss->slice_num)
+           && priv->slices[ss->slice_num].incarnation == ss->slice_incarnation;
+}
+
+
+/* Use the panadapter of the attached station's slice and the DAX IQ channel its
+ * operator chose for it. Both belong to the operator, so neither is changed.
+ * An application may try this every few seconds until a channel is chosen, so
+ * the radio is asked only once in a session for a panadapter not yet reported. */
+static int smartsdr_use_station_pan(RIG *rig, struct smartsdr_priv_data *priv,
+                                    struct smartsdr_stream_state *ss)
+{
+    const struct smartsdr_pan_info *pan = NULL;
+    int channel = 0;
+    int attempt;
+    int i;
+
+    if (!priv->pan_iq)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: pan_iq is off\n", __func__);
+        return -RIG_ENAVAIL;
+    }
+
+    for (attempt = 0; attempt < 2 && pan == NULL; attempt++)
+    {
+        if (attempt > 0)
+        {
+            if (priv->pans_asked)
+            {
+                break;
+            }
+
+            priv->pans_asked = 1;
+            (void)smartsdr_sync_display_slice_status(rig);
+        }
+
+        smartsdr_state_lock(priv);
+
+        if (!smartsdr_station_slice_valid(priv, ss))
+        {
+            smartsdr_state_unlock(priv);
+            return -RIG_ENAVAIL;
+        }
+
+        for (i = 0; i < SMARTSDR_MAX_SLICES && priv->slice_pan_id != 0U; i++)
+        {
+            if (priv->pans[i].id == priv->slice_pan_id
+                    && priv->pans[i].center_hz > 0.0)
+            {
+                pan = &priv->pans[i];
+                channel = pan->daxiq_channel;
+                ss->pan_id = pan->id;
+                priv->pan_center_hz = pan->center_hz;
+                break;
+            }
+        }
+
+        smartsdr_state_unlock(priv);
+    }
+
+    if (pan == NULL)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR's slice has no panadapter\n",
+                  __func__);
+        return -RIG_ENAVAIL;
+    }
+
+    if (channel <= 0)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: no DAX IQ channel is chosen for the "
+                  "panadapter in SmartSDR\n", __func__);
+        return -RIG_ECONF;
+    }
+
+    ss->dax_channel = channel;
+    return RIG_OK;
+}
+
+
 static int smartsdr_open_iq_stream(RIG *rig, struct smartsdr_priv_data *priv,
                                    struct smartsdr_stream_state *ss, int is_rx)
 {
     char cmd[128];
     int retval;
+
+    if (is_rx && priv->attached_handle != 0U)
+    {
+        return smartsdr_iq_create_stream(rig, priv, ss);
+    }
 
     if (is_rx)
     {
@@ -1729,6 +1840,17 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
         return -RIG_ENAVAIL;
     }
     smartsdr_state_unlock(priv);
+
+    if (is_iq && is_rx && priv->attached_handle != 0U)
+    {
+        retval = smartsdr_use_station_pan(rig, priv, ss);
+
+        if (retval != RIG_OK)
+        {
+            free(ss);
+            return retval;
+        }
+    }
 
     /* Resolve the radio IP before UDP registration so the nudge reaches the
      * correct address. */
@@ -3192,6 +3314,59 @@ void smartsdr_fail_open_streams(struct smartsdr_priv_data *priv,
 }
 
 
+/* The I/Q of an attached station ends without an error from the radio when
+ * SmartSDR closes the panadapter or its operator changes the DAX IQ channel.
+ * Fail the stream then, so the reader does not wait for samples. */
+static void smartsdr_check_station_iq(struct smartsdr_priv_data *priv)
+{
+    int i, p;
+
+    pthread_mutex_lock(&priv->stream_lock);
+
+    for (i = 0; i < SMARTSDR_MAX_RX_STREAMS; i++)
+    {
+        struct smartsdr_stream_state *ss = priv->rx_streams[i];
+        int alive = 0;
+
+        if (!ss || !ss->running || !stream_type_is_iq(ss->stream->type))
+        {
+            continue;
+        }
+
+        smartsdr_state_lock(priv);
+
+        if (priv->session_lost || priv->session_gen != ss->session_gen)
+        {
+            alive = 1;          /* reported as a lost session */
+        }
+        else if (smartsdr_station_slice_valid(priv, ss))
+        {
+            for (p = 0; p < SMARTSDR_MAX_SLICES; p++)
+            {
+                if (priv->pans[p].id == ss->pan_id)
+                {
+                    alive = priv->pans[p].daxiq_channel == ss->dax_channel;
+                    break;
+                }
+            }
+        }
+
+        smartsdr_state_unlock(priv);
+
+        if (!alive)
+        {
+            rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR closed or moved the "
+                      "slice or its panadapter, or changed the DAX IQ "
+                      "channel\n", __func__);
+            stream_mark_failed(ss->stream, RIG_COMM_REASON_NONE);
+            ss->running = 0;
+        }
+    }
+
+    pthread_mutex_unlock(&priv->stream_lock);
+}
+
+
 /* Only a datagram leaving this socket keeps alive the NAT mapping the radio
  * sends to, so the nudge is repeated from the receive loop rather than from
  * the TCP thread, which uses a different one. */
@@ -3240,6 +3415,11 @@ static void *smartsdr_dispatch_thread(void *arg)
         if (priv->nat_traversal)
         {
             smartsdr_nat_nudge_if_due(rig, &last_nudge_s);
+        }
+
+        if (priv->attached_handle != 0U)
+        {
+            smartsdr_check_station_iq(priv);
         }
 
         nbytes = recvfrom(priv->udp_sock, (char *)pkt_buf, sizeof(pkt_buf),

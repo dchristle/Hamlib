@@ -117,7 +117,9 @@ connects.
 | `status_timeout` | ms | 0 | Treat a value the radio reported as stale after this long, so reads report it unavailable. 0 keeps values indefinitely, which suits a radio that pushes status changes. |
 | `liveness_timeout` | ms, 500–3600000 | 20000 | Silence from the radio for this long declares the session lost. See §10. |
 | `vita_port` | 1–65535 | 4991 | UDP port the radio receives transmit data on, and the port the client prefers for its own socket. If the local port is busy, the client automatically registers a free port. Change this setting only if the radio listens on a different port. |
-| `iq_center` | Hz, 0–3e11 | 0 | RF centre in Hz to hold the IQ panadapter at regardless of slice tuning. `0` centres on the slice at IQ stream open and follows when the slice leaves the usable span. Applies immediately to an open IQ stream and persists across stream reopen or reconnect. |
+| `iq_center` | Hz, 0–3e11 | 0 | RF centre in Hz to hold the IQ panadapter at regardless of slice tuning. `0` centres on the slice at IQ stream open and follows when the slice leaves the usable span. Applies immediately to an open IQ stream and persists across stream reopen or reconnect. Not used when working for a running SmartSDR. |
+| `pan_iq` | 0/1 | 1 | When working for a running SmartSDR, an IQ stream carries the slice's own panadapter on the DAX IQ channel chosen for it in SmartSDR, and changes neither. `0` refuses IQ streams there. |
+| `station_in_use` | name | *(empty)* | Read only. The station whose slices this rig uses now; `Hamlib` when it is a station of its own, empty while it is not open. |
 | `tx_audio_source` | MIC/ACC/PC/DAX | MIC | What the radio modulates from, spelled as the radio names its own inputs. The radio holds the input selection and the DAX flag separately and they can contradict each other, so both are written together. Opening a transmit stream selects `DAX` for as long as it is open, because streamed audio is discarded otherwise. |
 
 ```sh
@@ -311,7 +313,9 @@ rigstreamtest -m 23013 -r 192.168.0.252:4992 -t iq_rx -s 48000 -c 1 -d 10
 
 I/Q needs `-c 1` — I and Q are components of one complex sample, not two
 channels. The backend binds the panadapter DAX-IQ needs when the stream opens,
-so nothing has to be prepared first.
+so nothing has to be prepared first, except when it works for a running
+SmartSDR: there the operator chooses a DAX IQ channel for the panadapter first
+(see below).
 
 Both TX types advertise `RIG_STREAM_CAP_TIMED_TX_COARSE` and
 `RIG_STREAM_CAP_BURST_PTT` with a 30 s scheduling horizon: the radio gates
@@ -323,6 +327,17 @@ frequency — they differ whenever the slice is not centred in its panadapter.
 While an I/Q stream is open, the backend re-centres the bound panadapter on
 the slice when opening or retuning places the slice outside the stream's usable
 span (moving a shared panadapter if another client views the same one).
+
+When working for a running SmartSDR (see §1), the panadapter and its DAX IQ
+channel belong to the operator, and the backend changes neither. It opens the
+stream on the channel chosen for the panadapter in SmartSDR, and the stream's
+centre frequency follows the panadapter when the operator moves it, or when the
+radio does because the slice was tuned out of its view. If no channel is
+chosen, opening fails with `RIG_ECONF`. If SmartSDR closes the panadapter or
+its channel is changed, reads fail with `RIG_EIO`; if the slice has no
+panadapter, opening fails with `RIG_ENAVAIL`. The slice can be tuned outside
+the stream; the application has to check. `iq_center` is refused, and a value
+set before opening the rig is dropped.
 
 ### Stream timestamps
 
@@ -524,7 +539,10 @@ port and sends nothing, while the stream still opens successfully.
 `rigstreamtest -m 23013 -r HOST:4992 -t iq_rx -c 1`. If it opens but no data
 arrives, the panadapter binding is what to look at: the backend uses the
 slice's own panadapter and creates one when the slice has none, so the log
-shows either the pan it found or a `display pan create`. See §6.
+shows either the pan it found or a `display pan create`. When it works for a
+running SmartSDR it creates none: `RIG_ECONF` means that no DAX IQ channel is
+chosen for the panadapter in SmartSDR, `RIG_ENAVAIL` that the slice has no
+panadapter. See §6.
 
 **The radio drops the connection after ~15 s.** SmartSDR disconnects clients
 that stop pinging. The backend runs a keepalive thread; if it cannot start,

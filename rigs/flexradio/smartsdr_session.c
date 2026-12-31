@@ -396,6 +396,8 @@ int smartsdr_control_start(RIG *rig)
 
     smartsdr_state_lock(priv);
     memset(priv->slices, 0, sizeof(priv->slices));
+    memset(priv->pans, 0, sizeof(priv->pans));
+    priv->pans_asked = 0;
     smartsdr_props_clear_slice(priv);
     priv->split_created_slice = -1;
     priv->split_tx_slice = priv->session_lost && priv->station_id[0]
@@ -1497,6 +1499,7 @@ static int smartsdr_attach_station(RIG *rig)
     priv->attached_handle = station.handle;
     priv->attached_tx_stream = 0;
     memcpy(priv->station_id, station.client_id, sizeof(priv->station_id));
+    priv->iq_held_center_hz = 0.0;      /* its panadapter stays where it is */
     smartsdr_state_unlock(priv);
     rig_debug(RIG_DEBUG_VERBOSE, "%s: working for %s at station %s\n", __func__,
               station.program, station.name);
@@ -1514,7 +1517,7 @@ int smartsdr_register_session(RIG *rig)
         "client gui",          /* required before creating streams */
         "client program Hamlib",
         /* Set station + DAX/MTU before subscribing to streams. */
-        "client station Hamlib",
+        "client station " SMARTSDR_OWN_STATION,
         "client set send_reduced_bw_dax=1",
         "client set enforce_network_mtu=1 network_mtu=1500",
         "keepalive enable",
@@ -1561,6 +1564,60 @@ int smartsdr_register_session(RIG *rig)
 
 
 
+/* Keep what a status line says about a panadapter. The slice it belongs to may
+ * not be known yet, so every panadapter is kept. rest is the line after the id.
+ * Called with the state lock held. */
+static void smartsdr_record_pan(struct smartsdr_priv_data *priv, uint32_t id,
+                                const char *rest)
+{
+    struct smartsdr_pan_info *pan = NULL;
+    const char *p;
+    double center_mhz;
+    int i;
+
+    for (i = 0; i < SMARTSDR_MAX_SLICES; i++)
+    {
+        if (priv->pans[i].id == id)
+        {
+            pan = &priv->pans[i];
+            break;
+        }
+
+        if (pan == NULL && priv->pans[i].id == 0U)
+        {
+            pan = &priv->pans[i];
+        }
+    }
+
+    if (pan == NULL)
+    {
+        return;
+    }
+
+    if (strncmp(rest, " removed", 8) == 0)
+    {
+        memset(pan, 0, sizeof(*pan));
+        return;
+    }
+
+    pan->id = id;
+    p = strstr(rest, " daxiq_channel=");
+
+    if (p != NULL)
+    {
+        pan->daxiq_channel = (int)strtol(p + 15, NULL, 10);
+    }
+
+    p = strstr(rest, " center=");
+
+    if (p != NULL && smartsdr_status_as_double(p + 8, &center_mhz)
+            && center_mhz > 0.0)
+    {
+        pan->center_hz = center_mhz * 1e6;
+    }
+}
+
+
 static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
 {
     struct smartsdr_priv_data *priv =
@@ -1591,6 +1648,8 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
     {
         return;
     }
+
+    smartsdr_record_pan(priv, (uint32_t)pan_ul, endp);
 
     /* DAX-IQ is referenced to the panadapter centre rather than the slice
      * frequency; they differ whenever the slice is not centred in its pan. */
@@ -1657,6 +1716,7 @@ static void smartsdr_absorb_display_pan_status(RIG *rig, const char *line)
                             && (uint32_t)pan_ul
                             == priv->pan_waterfall_bind_pan_id);
         int infer_pan = (!priv->own_slice
+                         && priv->attached_handle == 0U
                          && priv->slice_pan_id == 0U
                          && priv->pan_waterfall_bind_pan_id == 0U);
 
