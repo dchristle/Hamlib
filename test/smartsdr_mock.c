@@ -1036,7 +1036,7 @@ static void *mock_run(void *arg)
     char asm_buf[8192];
     size_t asm_len = 0;
 
-    while (!m->stop)
+    for (;;)
     {
         fd_set r;
         struct timeval tv;
@@ -1046,6 +1046,11 @@ static void *mock_run(void *arg)
         int drop;
 
         pthread_mutex_lock(&m->lock);
+        if (m->stop)
+        {
+            pthread_mutex_unlock(&m->lock);
+            break;
+        }
         drop = m->drop_client;
         m->drop_client = 0;
         udp_fd = m->udp_fd;

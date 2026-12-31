@@ -47,6 +47,7 @@
 #include "hamlib/port.h"
 #include "hamlib/rig_state.h"
 #include "misc.h"
+#include "rig_internal.h"
 #include "cache.h"
 #include "network.h"
 #include "iofunc.h"
@@ -1084,7 +1085,7 @@ static void smartsdr_report_session_loss(RIG *rig, unsigned reason,
      * the reason, so writing them the other way round lets it pair a fresh
      * status with the previous reason. */
     STATE(rig)->comm_reason = (rig_comm_reason_t)reason;
-    STATE(rig)->comm_status = RIG_COMM_STATUS_DISCONNECTED;
+    rig_comm_status_store(STATE(rig), RIG_COMM_STATUS_DISCONNECTED);
     smartsdr_state_unlock(priv);
 
     smartsdr_fail_open_streams(priv, generation, reason);
@@ -2054,17 +2055,14 @@ static int smartsdr_reestablish(RIG *rig)
 
     if (retval != RIG_OK)
     {
-        network_close(rp);
-        return retval;
+        goto close_port;
     }
 
     retval = smartsdr_register_session(rig);
 
     if (retval != RIG_OK)
     {
-        smartsdr_control_stop(rig);
-        network_close(rp);
-        return retval;
+        goto stop_control;
     }
 
     if (priv->own_slice || priv->attached_handle != 0U)
@@ -2076,9 +2074,7 @@ static int smartsdr_reestablish(RIG *rig)
 
         if (retval != RIG_OK)
         {
-            smartsdr_control_stop(rig);
-            network_close(rp);
-            return retval;
+            goto stop_control;
         }
     }
 
@@ -2096,19 +2092,23 @@ static int smartsdr_reestablish(RIG *rig)
             priv->keepalive_running = 0;
             rig_debug(RIG_DEBUG_ERR, "%s: keepalive thread create failed\n",
                       __func__);
-            /* The control thread this call started goes back with it, as on
-             * the registration failure above. The reconnect loop retries and
-             * would stop it then, but a function that reports failure should
-             * not leave a thread running behind it. */
-            smartsdr_control_stop(rig);
-            network_close(rp);
-            return -RIG_EINTERNAL;
+            retval = -RIG_EINTERNAL;
+            goto stop_control;
         }
     }
 
     smartsdr_query_info(rig);
 
     return RIG_OK;
+
+stop_control:
+    smartsdr_control_stop(rig);
+close_port:
+    /* The keepalive thread can still be writing to the replacement port. */
+    pthread_mutex_lock(&priv->tcp_mutex);
+    network_close(rp);
+    pthread_mutex_unlock(&priv->tcp_mutex);
+    return retval;
 }
 
 
@@ -2155,7 +2155,7 @@ static void *smartsdr_reconnect_loop(void *arg)
             priv->session_lost_reason = RIG_COMM_REASON_NONE;
             priv->session_lost = 0;
             STATE(rig)->comm_reason = RIG_COMM_REASON_NONE;
-            STATE(rig)->comm_status = RIG_COMM_STATUS_OK;
+            rig_comm_status_store(STATE(rig), RIG_COMM_STATUS_OK);
             smartsdr_state_unlock(priv);
         }
         else

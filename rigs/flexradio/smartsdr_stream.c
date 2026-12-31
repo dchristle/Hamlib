@@ -1906,7 +1906,10 @@ static int smartsdr_stream_open_locked(RIG *rig, struct rig_stream *stream)
         }
     }
 
-    stream->backend_priv = ss;
+    if (is_rx)
+    {
+        stream->backend_priv = ss;
+    }
     return RIG_OK;
 }
 
