@@ -135,6 +135,20 @@ const struct confparams smartsdr_config_params[] =
         "opened.",
         "0", RIG_CONF_NUMERIC, {.n = {0, 3e11, 1}}
     },
+    {
+        TOK_PAN_IQ, "pan_iq", "IQ of SmartSDR's panadapter",
+        "When this rig works for a running SmartSDR, an IQ stream carries the "
+        "slice's own panadapter on the DAX IQ channel chosen for it in "
+        "SmartSDR, and changes neither. Off refuses IQ streams there.",
+        "1", RIG_CONF_CHECKBUTTON, {}
+    },
+    {
+        TOK_STATION_IN_USE, "station_in_use", "Station in use",
+        "Read only: name of the station whose slices this rig uses now, "
+        SMARTSDR_OWN_STATION " when it is a station of its own, empty while it "
+        "is not open.",
+        "", RIG_CONF_STRING, {}
+    },
     { RIG_CONF_END, NULL, }
 };
 
@@ -274,6 +288,10 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         priv->spectrum_enabled = (uint8_t)(atoi(val) != 0);
         return RIG_OK;
 
+    case TOK_PAN_IQ:
+        priv->pan_iq = (uint8_t)(atoi(val) != 0);
+        return RIG_OK;
+
     case TOK_TX_AUDIO_SOURCE:
         if (val == NULL
                 || (strcmp(val, "MIC") != 0 && strcmp(val, "ACC") != 0
@@ -339,6 +357,11 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         }
         return RIG_OK;
     }
+
+    case TOK_STATION_IN_USE:
+        rig_debug(RIG_DEBUG_ERR, "%s: station_in_use is read only; set station\n",
+                  __func__);
+        return -RIG_EINVAL;
 
     case TOK_STATION:
         if (val != NULL && strlen(val) >= sizeof(priv->station))
@@ -444,6 +467,10 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         SNPRINTF(val, val_len, "%d", priv->spectrum_enabled ? 1 : 0);
         return RIG_OK;
 
+    case TOK_PAN_IQ:
+        SNPRINTF(val, val_len, "%d", priv->pan_iq ? 1 : 0);
+        return RIG_OK;
+
     case TOK_IQ_CENTER:
     {
         double hz;
@@ -474,6 +501,32 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         SNPRINTF(val, val_len, "%s", priv->station);
         smartsdr_state_unlock(priv);
         return RIG_OK;
+
+    case TOK_STATION_IN_USE:
+    {
+        const int opened = STATE(rig)->comm_state;
+        const char *name = opened ? SMARTSDR_OWN_STATION : "";
+        int i;
+
+        smartsdr_state_lock(priv);
+
+        if (opened && priv->attached_handle != 0U)
+        {
+            name = "";
+
+            for (i = 0; i < SMARTSDR_MAX_STATIONS; i++)
+            {
+                if (priv->stations[i].handle == priv->attached_handle)
+                {
+                    name = priv->stations[i].name;
+                }
+            }
+        }
+
+        SNPRINTF(val, val_len, "%s", name);
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
+    }
 
     case TOK_SPLIT_SLICE:
         if (priv->split_slice_override < 0)

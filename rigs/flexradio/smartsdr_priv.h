@@ -203,6 +203,14 @@ struct smartsdr_slice_info
     int     filter_hi;
 };
 
+/* What the radio last reported about a panadapter, whoever owns it. */
+struct smartsdr_pan_info
+{
+    uint32_t id;            /* zero when the entry is free */
+    int      daxiq_channel; /* DAX IQ channel chosen for it, 0 = none */
+    double   center_hz;     /* zero until reported */
+};
+
 /* A station (SmartSDR or another GUI client) that is connected to the radio. */
 #define SMARTSDR_MAX_STATIONS 8
 struct smartsdr_station
@@ -267,6 +275,8 @@ struct smartsdr_priv_data
     /* Values tracked from radio status, indexed by SMARTSDR_P_*. */
     struct smartsdr_prop_value props[SMARTSDR_PROP_COUNT];
     struct smartsdr_slice_info slices[SMARTSDR_MAX_SLICES];
+    struct smartsdr_pan_info pans[SMARTSDR_MAX_SLICES]; /* at most one per slice */
+    int pans_asked;                     /* the radio was asked for them again */
     uint64_t tx_order;                  /* orders TX reports across partial slice status */
     int split_created_slice;            /* slice we created for split, else -1 */
     int split_tx_slice;                 /* TX slice selected for split, else -1 */
@@ -379,6 +389,7 @@ struct smartsdr_priv_data
      * datagrams, so bins are reassembled by their start index before a line is
      * handed to the application. */
     uint8_t spectrum_enabled;           /* config: create/bind a panadapter */
+    uint8_t pan_iq;                     /* config: IQ of SmartSDR's own panadapter */
     uint32_t spectrum_pan_id;           /* the panadapter being read */
     int spectrum_pan_created;           /* 1 if this backend created it */
     double spectrum_center_hz;
@@ -422,6 +433,11 @@ struct smartsdr_priv_data
 #define TOK_VITA_PORT        TOKEN_BACKEND(10)
 #define TOK_IQ_CENTER        TOKEN_BACKEND(11)
 #define TOK_STATION          TOKEN_BACKEND(12)
+#define TOK_PAN_IQ           TOKEN_BACKEND(13)
+#define TOK_STATION_IN_USE   TOKEN_BACKEND(14)
+
+/* What this client calls itself when it is a station of its own. */
+#define SMARTSDR_OWN_STATION "Hamlib"
 
 /* Radio UDP port carrying VITA-49 IQ/audio (same as Flex GUI clients), and
  * the default for the vita_port token. */

@@ -1643,6 +1643,7 @@ void test_own_client_handle_survives_other_client_slice_status(void)
 
 static void test_receive_iq_adopts_own_client_slice_without_creating(void)
 {
+    char station[64] = "?";
     struct smartsdr_mock m;
     RIG *rig;
     struct smartsdr_priv_data *priv;
@@ -1678,6 +1679,12 @@ static void test_receive_iq_adopts_own_client_slice_without_creating(void)
     rig = rig_on_mock(&m, RIG_MODEL_SMARTSDR_IQ);
     TEST_ASSERT(rig_open(rig) == RIG_OK);
     priv = priv_of(rig);
+
+    /* A station of its own, named as it registered. */
+    TEST_CHECK(smartsdr_mock_saw(&m, "client station Hamlib"));
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig, "station_in_use"),
+                             station, sizeof(station)) == RIG_OK);
+    TEST_CHECK(strcmp(station, "Hamlib") == 0);
 
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice create"));
     smartsdr_state_lock(priv);

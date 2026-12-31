@@ -53,6 +53,7 @@ static const char *const smartsdr_tokens[] =
     "liveness_timeout",
     "vita_port",
     "iq_center",
+    "pan_iq",
 };
 
 #define SMARTSDR_TOKEN_COUNT \
@@ -741,6 +742,7 @@ void test_settings_do_not_disturb_each_other(void)
         "45000",    /* liveness_timeout */
         "4993",     /* vita_port       */
         "14080000", /* iq_center       */
+        "0",        /* pan_iq          */
     };
     RIG *rig = conf_rig();
     int i;
