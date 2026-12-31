@@ -521,8 +521,8 @@ static int set_ptt_locked(RIG *rig, ptt_t ptt)
         {
             smartsdr_state_lock(priv);
             priv->attached_keyed = 0;
-            smartsdr_state_unlock(priv);
             smartsdr_clear_pending_key(rig);
+            smartsdr_state_unlock(priv);
             smartsdr_restore_station_dax(rig);
         }
 

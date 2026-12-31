@@ -2454,6 +2454,7 @@ static void accept_station_dax(void *arg)
     smartsdr_state_lock(priv);
     priv->station_dax = priv->restore_station_dax == SMARTSDR_DAX_ON;
     priv->restore_station_dax = SMARTSDR_DAX_KEEP;
+    smartsdr_finish_recovery(priv);
     smartsdr_state_unlock(priv);
 }
 

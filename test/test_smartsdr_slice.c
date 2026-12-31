@@ -1596,6 +1596,7 @@ static void test_station_left_keyed(void)
     {
         { "still on the air",   STATION_A "tx=1", ON_THE_AIR STATION, 1 },
         { "told late",          STATION_A "tx=1", NULL, 1, 0, ON_THE_AIR STATION },
+        { "TX flag late",       STATION_A, ON_THE_AIR STATION, 1, 0, "slice 0 tx=1" },
         { "handle late",        STATION_A "tx=1", "interlock state=TRANSMITTING",
           1, 0, "interlock tx_client_handle=" STATION },
         { "state late",         STATION_A "tx=1", "interlock tx_client_handle=" STATION,
@@ -1680,6 +1681,20 @@ static void test_unconfirmed_tx_retried_on_next_open(void)
     rig_cleanup(rig);
     rig = open_attached(&m);
     TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
+
+    /* A later READY resolves the uncertainty before another operator MOX. */
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    lose_connection(&m, rig, 0);
+    set_station(&m, STATION_A, NULL, ON_THE_AIR STATION);
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    smartsdr_mock_push_status(&m, "interlock state=READY");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    rig_close(rig);
+    rig_cleanup(rig);
+    set_station(&m, STATION_A "tx=1", NULL, ON_THE_AIR STATION);
+    rig = open_attached(&m);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 0"));
     close_on_mock(rig, &m);
 }
 
@@ -1715,6 +1730,38 @@ static void test_keyed_split_survives_route_change(void)
     rig = open_attached(&m);
     TEST_CHECK(smartsdr_mock_count(&m, "xmit 0") == 1);
     TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove"));
+    close_on_mock(rig, &m);
+}
+
+
+static void test_failed_unkey_preserves_created_split(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    smartsdr_mock_on_cmd_status(&m, "slice create", STATION_C "tx=0", 0, 0);
+    rig = open_attached(&m);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    TEST_ASSERT(rig_set_split_freq(rig, RIG_VFO_CURR, 14075000) == RIG_OK);
+    TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    lose_connection(&m, rig, 0);
+
+    set_station(&m, STATION_A "tx=0", STATION_C "tx=1", ON_THE_AIR STATION);
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_fail(&m, "xmit 0", "50000043");
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) != RIG_OK);
+    rig_cleanup(rig);
+    TEST_CHECK(smartsdr_mock_saw(&m, "xmit 0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice remove"));
+
+    smartsdr_mock_fail(&m, NULL, NULL);
+    smartsdr_mock_forget(&m);
+    rig = open_attached(&m);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "xmit 0", "slice remove 5"));
     close_on_mock(rig, &m);
 }
 
@@ -1863,10 +1910,16 @@ static void test_attached_dax_recovery(void)
     rig = open_attached(&m);
     TEST_ASSERT(open_tx_stream(rig, RIG_OK) != NULL);
     lose_connection(&m, rig, 0);
-    set_station(&m, STATION_A "tx=1", "transmit dax=1", "interlock state=READY");
+    set_station(&m, STATION_A "tx=1", "transmit dax=1", ON_THE_AIR STATION);
     smartsdr_mock_forget(&m);
     rig = open_attached(&m);
-    TEST_CHECK(smartsdr_mock_saw(&m, "transmit set dax=0"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set dax=0"));
+    smartsdr_mock_push_status(&m, "interlock state=READY");
+    TEST_ASSERT(smartsdr_mock_wait_for(&m, "transmit set dax=0", 1, 5000));
+    TEST_ASSERT(smartsdr_transaction(rig, "ping") == RIG_OK);
+    smartsdr_state_lock(priv_of(rig));
+    TEST_CHECK(priv_of(rig)->left_behind_ms == 0);
+    smartsdr_state_unlock(priv_of(rig));
     TEST_CHECK(!smartsdr_mock_saw(&m, "xmit "));
     close_on_mock(rig, &m);
 }
@@ -2363,6 +2416,7 @@ TEST_LIST =
     { "station_left_keyed", test_station_left_keyed },
     { "unconfirmed_tx_retried_on_next_open", test_unconfirmed_tx_retried_on_next_open },
     { "keyed_split_survives_route_change", test_keyed_split_survives_route_change },
+    { "failed_unkey_preserves_created_split", test_failed_unkey_preserves_created_split },
     { "split_slice_left_behind", test_split_slice_left_behind },
     { "station_left_keyed_after_automatic_reconnect", test_station_left_keyed_after_automatic_reconnect },
     { "attached_tx_needs_current_dax_status", test_attached_tx_needs_current_dax_status },

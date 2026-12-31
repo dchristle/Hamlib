@@ -516,8 +516,8 @@ int smartsdr_close(RIG *rig)
     {
         smartsdr_state_lock(priv);
         priv->attached_keyed = 0;
-        smartsdr_state_unlock(priv);
         smartsdr_clear_pending_key(rig);
+        smartsdr_state_unlock(priv);
     }
     if (!priv->session_lost)
     {

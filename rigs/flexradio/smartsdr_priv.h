@@ -192,6 +192,7 @@ struct smartsdr_slice_info
     uint8_t in_use;
     uint8_t active;
     uint8_t mode_seen;
+    uint8_t tx_seen;
     uint32_t client_handle; /* station owning this slice, zero until reported */
     uint32_t pan_id;        /* panadapter the slice is on, zero until reported */
     char letter;            /* A-H within the owning station, 0 until reported */
@@ -251,6 +252,7 @@ struct smartsdr_priv_data
     uint8_t split_route_lost;          /* do not silently key Main after losing Sub */
     struct smartsdr_key_target key_target;
     uint8_t attached_keyed;             /* keyed a station that outlives this client */
+    uint8_t pending_key;                /* unconfirmed key saved for a later open */
     uint8_t dax_wait_rx;              /* restore OFF when MOX ends */
     uint8_t station_dax_seen;
     uint8_t station_dax;                /* DAX is the transmit source, as reported */

@@ -414,6 +414,7 @@ int smartsdr_control_start(RIG *rig)
     priv->attached_handle = 0U;
     priv->attached_keyed = 0;
     priv->attached_tx_stream = 0;
+    priv->pending_key = 0;
     priv->dax_wait_rx = 0;
     priv->station_dax_seen = 0;
     priv->station_dax = 0;
@@ -1858,6 +1859,12 @@ static int smartsdr_parse_S(RIG *rig, char *s)
         if (smartsdr_status_find(s, "state") != NULL)
         {
             priv->tx_status_seen = 1;
+            if (priv->pending_key
+                    && (!strcmp(priv->props[SMARTSDR_P_STATE].sval, "READY")
+                        || !strcmp(priv->props[SMARTSDR_P_STATE].sval, "RECEIVE")))
+            {
+                smartsdr_clear_pending_key(rig);
+            }
         }
         v = smartsdr_status_find(s, "tx_client_handle");
         if (v != NULL)

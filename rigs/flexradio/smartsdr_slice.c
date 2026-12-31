@@ -46,6 +46,16 @@
 #include "smartsdr_stream.h"
 
 
+void smartsdr_finish_recovery(struct smartsdr_priv_data *priv)
+{
+    if (!priv->attached_keyed && priv->split_created_slice < 0
+            && priv->restore_station_dax == SMARTSDR_DAX_KEEP)
+    {
+        priv->left_behind_ms = 0;
+    }
+}
+
+
 static void forget_slice(struct smartsdr_priv_data *priv, int slice)
 {
     uint64_t next = priv->slices[slice].incarnation + 1;
@@ -54,6 +64,7 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
     if (priv->split_created_slice == slice)
     {
         priv->split_created_slice = -1;
+        smartsdr_finish_recovery(priv);
     }
     if (priv->selected_sub == slice || priv->slicenum == slice)
     {
@@ -127,6 +138,7 @@ static void reconcile_tx_owner(struct smartsdr_priv_data *priv, int slice)
 
 static void note_tx_slice(struct smartsdr_priv_data *priv, int slice)
 {
+    priv->slices[slice].tx_seen = 1;
     priv->slices[slice].tx_order = ++priv->tx_order;
     reconcile_tx_owner(priv, slice);
 }
@@ -217,6 +229,7 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
         }
         else
         {
+            priv->slices[slicenum].tx_seen = 1;
             priv->slices[slicenum].tx_order = 0;
         }
     }
@@ -1062,7 +1075,8 @@ void smartsdr_clear_pending_key(RIG *rig)
     struct smartsdr_priv_data *priv = STATE(rig)->priv;
     int i;
 
-    smartsdr_state_lock(priv);
+    priv->pending_key = 0;
+    smartsdr_finish_recovery(priv);
     pthread_mutex_lock(&left_behind_lock);
     for (i = 0; i < LEFT_BEHIND_MAX; i++)
     {
@@ -1074,7 +1088,6 @@ void smartsdr_clear_pending_key(RIG *rig)
         }
     }
     pthread_mutex_unlock(&left_behind_lock);
-    smartsdr_state_unlock(priv);
 }
 
 
@@ -1102,37 +1115,51 @@ static int take_left_behind(const char *radio, uint32_t station, const char *id,
 
 /* The radio tells a new client who transmits in its own time, which can be
  * after it has answered every subscription. */
-static int wait_for_tx_status(struct smartsdr_priv_data *priv)
+static int tx_status_complete(struct smartsdr_priv_data *priv,
+                              const struct left_behind *note)
+{
+    const char *state = priv->props[SMARTSDR_P_STATE].sval;
+    const struct smartsdr_slice_info *slice;
+
+    if (!priv->tx_status_seen)
+    {
+        return 0;
+    }
+    if (!strcmp(state, "READY") || !strcmp(state, "RECEIVE"))
+    {
+        return 1;
+    }
+    if (strcmp(state, "TRANSMITTING") || !priv->interlock_tx_client_handle_seen
+            || !priv->interlock_tx_client_handle)
+    {
+        return 0;
+    }
+    if (priv->interlock_tx_client_handle != note->station || note->keyed_slice < 0)
+    {
+        return 1;
+    }
+
+    slice = &priv->slices[note->keyed_slice];
+    return slice->in_use && slice->client_handle && slice->letter && slice->tx_seen;
+}
+
+
+/* Keep the decision and the recovery snapshot under the same state lock. */
+static int wait_for_tx_status(struct smartsdr_priv_data *priv,
+                              const struct left_behind *note)
 {
     int64_t deadline = smartsdr_now_ms() + TX_STATUS_WAIT_MS;
-    int seen;
-
-    for (;;)
+    while (!tx_status_complete(priv, note))
     {
-        smartsdr_state_lock(priv);
-        const char *state = priv->props[SMARTSDR_P_STATE].sval;
-        seen = priv->tx_status_seen
-               && (!strcmp(state, "READY") || !strcmp(state, "RECEIVE")
-                   || (!strcmp(state, "TRANSMITTING")
-                       && priv->interlock_tx_client_handle_seen
-                       && priv->interlock_tx_client_handle != 0U));
-        smartsdr_state_unlock(priv);
-
-        if (seen || smartsdr_now_ms() >= deadline)
+        if (smartsdr_now_ms() >= deadline)
         {
-            break;
+            return 0;
         }
-
+        smartsdr_state_unlock(priv);
         hl_usleep(20 * 1000);
+        smartsdr_state_lock(priv);
     }
-
-    if (!seen)
-    {
-        rig_debug(RIG_DEBUG_WARN, "%s: the radio does not say whether it still "
-                  "transmits; a lost connection may have left it keyed\n",
-                  __func__);
-    }
-    return seen;
+    return 1;
 }
 
 
@@ -1154,15 +1181,20 @@ static void undo_left_behind(RIG *rig)
     {
         int keyed, slice = note.split_slice;
 
+        smartsdr_state_lock(priv);
         if ((note.keyed_slice >= 0 || note.restore_dax == SMARTSDR_DAX_OFF)
-                && !wait_for_tx_status(priv))
+                && !wait_for_tx_status(priv, &note))
         {
             /* Never unkey asynchronously on a later, possibly unrelated MOX. */
             save_note(note);
+            priv->pending_key = note.keyed_slice >= 0;
+            smartsdr_state_unlock(priv);
+            rig_debug(RIG_DEBUG_WARN, "%s: the radio does not say whether it still "
+                      "transmits; a lost connection may have left it keyed\n",
+                      __func__);
             return;
         }
 
-        smartsdr_state_lock(priv);
         priv->left_behind_ms = note.when_ms;
         priv->restore_station_dax = note.restore_dax;
         keyed = note.keyed_slice >= 0
@@ -1209,7 +1241,9 @@ static void undo_left_behind(RIG *rig)
         {
             return;
         }
-        priv->left_behind_ms = 0;
+        smartsdr_state_lock(priv);
+        smartsdr_finish_recovery(priv);
+        smartsdr_state_unlock(priv);
     }
 }
 
@@ -1474,7 +1508,10 @@ void smartsdr_release_opened_slice(RIG *rig)
     pthread_mutex_lock(&priv->stream_session_mutex);
     if (!priv->session_lost)
     {
-        (void)remove_owned_slice(rig, &priv->split_created_slice);
+        if (!priv->attached_keyed)
+        {
+            (void)remove_owned_slice(rig, &priv->split_created_slice);
+        }
         (void)remove_owned_slice(rig, &priv->opened_slice);
     }
     pthread_mutex_unlock(&priv->stream_session_mutex);
