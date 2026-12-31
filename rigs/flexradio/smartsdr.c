@@ -349,13 +349,11 @@ static int smartsdr_open_session(RIG *rig)
     int saved_timeout = rp->timeout;
 
     /* A new session starts healthy with no DAX routing of its own. */
-    priv->session_lost = 0;
     priv->session_lost_reason = RIG_COMM_REASON_NONE;
     priv->dax_tx_routed_slice = -1;
     priv->interlock_tx_client_handle = 0U;
     priv->interlock_tx_client_handle_seen = 0;
     priv->tx_status_seen = 0;
-    priv->was_attached = 0;
     priv->attached_keyed = 0;
     priv->left_behind_ms = 0;
     priv->attached_tx_stream = 0;
@@ -468,6 +466,9 @@ int smartsdr_open(RIG *rig)
 
     ENTERFUNC;
 
+    priv->station_id[0] = '\0';
+    priv->session_lost = 0;
+
     /* Nothing can be commanded until something is reading the answers. */
     retval = smartsdr_control_start(rig);
 
@@ -503,20 +504,23 @@ int smartsdr_close(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
 
+    int keyed;
+
     ENTERFUNC;
 
+    smartsdr_session_stop_reconnect(rig);
+    smartsdr_state_lock(priv);
+    keyed = priv->attached_keyed && !priv->session_lost;
+    smartsdr_state_unlock(priv);
+
     /* The radio unkeys a station that leaves, but not one that stays. */
-    if (priv->attached_keyed && smartsdr_transaction(rig, "xmit 0") == RIG_OK)
+    if (keyed && smartsdr_transaction(rig, "xmit 0") == RIG_OK)
     {
         smartsdr_state_lock(priv);
         priv->attached_keyed = 0;
         smartsdr_state_unlock(priv);
         smartsdr_restore_station_dax(rig);
     }
-
-    /* Stop reconnecting first: closing is deliberate, and the thread would
-     * otherwise race to rebuild what is being dismantled. */
-    smartsdr_session_stop_reconnect(rig);
 
     /* Metering and spectrum each hold a reference to the shared UDP socket. */
     smartsdr_meters_stop(rig);

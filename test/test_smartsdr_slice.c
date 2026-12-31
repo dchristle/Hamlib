@@ -1965,6 +1965,64 @@ static void test_attached_slice_number_is_used_again(void)
 }
 
 
+static void test_attached_reconnect_preserves_identity(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+    int waited;
+    char ping[] = "ping";
+
+    start_station(&m);
+    set_station(&m, STATION_A "tx=1", THIRD_B, NULL);
+    rig = rig_for_station(&m, "");
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "auto_reconnect"), "1") == RIG_OK);
+    TEST_ASSERT(rig_set_conf(rig, rig_token_lookup(rig, "split_slice"), "B") == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON, RIG_VFO_SUB) == RIG_OK);
+
+    /* Same GUI, new handle. The raw index for B belongs to someone else. */
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_forget(&m);
+    smartsdr_mock_on_cmd_status(&m, "sub client all", "client 0x77 connected "
+                                "client_id=ID-" STATION " program=SmartSDR-Win station=HERE", 0, 0);
+    strcpy(m.slice_status, "slice 1 in_use=1 index_letter=B client_handle=" OTHER_STATION);
+    smartsdr_mock_on_cmd_status(&m, "sub slice all", "slice 0 in_use=1 index_letter=A "
+                                "RF_frequency=14.074000 client_handle=0x77", 0, 0);
+    smartsdr_mock_on_cmd_status(&m, "sub slice all", "slice 2 in_use=1 index_letter=B "
+                                "RF_frequency=14.076000 client_handle=0x77", 0, 0);
+    smartsdr_mock_hold(&m, "sub pan all");
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_ASSERT(smartsdr_mock_wait_held(&m, 8000));
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14077000) != RIG_OK);
+    smartsdr_mock_release(&m);
+    for (waited = 0; waited < 10000 && priv_of(rig)->session_lost; waited += 10)
+    {
+        usleep(10000);
+    }
+    TEST_ASSERT(!priv_of(rig)->session_lost);
+    TEST_ASSERT(rig_set_split_freq(rig, RIG_VFO_CURR, 14078000) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "slice tune 2"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune 1"));
+
+    smartsdr_mock_push_status(&m, "slice 2 index_letter=C");
+    TEST_ASSERT(smartsdr_transaction(rig, ping) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_set_split_freq(rig, RIG_VFO_CURR, 14079000) != RIG_OK);
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) != RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice tune"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit 1"));
+
+    smartsdr_mock_clear_cmd_status(&m);
+    smartsdr_mock_station(&m, OTHER_STATION, "REMOTE", "192.0.2.1");
+    smartsdr_mock_on_cmd_status(&m, "sub audio all",
+                                "stream 0x84000001 type=dax_tx client_handle=0x88 ip=127.0.0.1", 0, 0);
+    smartsdr_session_lost(rig, RIG_COMM_REASON_LINK_TIMEOUT);
+    TEST_CHECK(smartsdr_mock_wait_for(&m, "sub client all", 2, 12000) >= 2);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "client bind"));
+    close_on_mock(rig, &m);
+}
+
+
 static void test_attached_morse_goes_out_on_our_slice(void)
 {
     struct smartsdr_mock m;
@@ -2015,6 +2073,7 @@ static void test_station_left_keyed_through_a_failed_open(void)
 
 TEST_LIST =
 {
+    { "attached_reconnect_preserves_identity", test_attached_reconnect_preserves_identity },
     { "station_choice", test_station_choice },
     { "station_elsewhere_reopened", test_station_elsewhere_reopened },
     { "attached_split_off_leaves_the_transmitter", test_attached_split_off_leaves_the_transmitter },

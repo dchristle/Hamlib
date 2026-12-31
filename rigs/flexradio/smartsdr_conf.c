@@ -322,6 +322,11 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         {
             char letter = (char)('A' + n);
 
+            if (priv->session_lost && STATE(rig)->comm_state)
+            {
+                return -RIG_EIO;
+            }
+
             /* Open and working for a SmartSDR, the rig stays with its slice. */
             if (priv->attached_handle != 0U && priv->control_started)
             {
@@ -342,10 +347,16 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             return -RIG_EINVAL;
         }
 
+        smartsdr_state_lock(priv);
         SNPRINTF(priv->station, sizeof(priv->station), "%s", val ? val : "");
+        smartsdr_state_unlock(priv);
         return RIG_OK;
 
     case TOK_SPLIT_SLICE:
+        if (priv->session_lost && STATE(rig)->comm_state)
+        {
+            return -RIG_EIO;
+        }
         if (val == NULL || val[0] == '\0')
         {
             smartsdr_state_lock(priv);
@@ -354,6 +365,7 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
                 priv->split_tx_slice = -1;
                 priv->selected_sub = -1;
                 priv->split_slice_override = -1;
+                priv->split_route_lost = 0;
             }
             smartsdr_state_unlock(priv);
             return RIG_OK;
@@ -387,6 +399,7 @@ int smartsdr_set_conf(RIG *rig, hamlib_token_t token, const char *val)
             if (slice >= 0)
             {
                 priv->split_slice_override = n;
+                priv->split_route_lost = 0;
                 priv->split_tx_slice = slice;
                 priv->selected_sub = -1;
             }
@@ -457,7 +470,9 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         return RIG_OK;
 
     case TOK_STATION:
+        smartsdr_state_lock(priv);
         SNPRINTF(val, val_len, "%s", priv->station);
+        smartsdr_state_unlock(priv);
         return RIG_OK;
 
     case TOK_SPLIT_SLICE:

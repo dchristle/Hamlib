@@ -52,6 +52,11 @@ int smartsdr_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     /* VFO B addresses the transmit slice, which is how Hamlib reaches the
      * second frequency on a radio whose slices each have only one. */
+    if (priv->session_lost)
+    {
+        RETURNFUNC(-RIG_EIO);
+    }
+
     if (smartsdr_vfo_is_sub(vfo) == 1)
     {
         RETURNFUNC(smartsdr_set_split_freq(rig, vfo, freq));
@@ -486,6 +491,11 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     int retval;
     ENTERFUNC;
 
+    if (priv->session_lost)
+    {
+        RETURNFUNC(-RIG_EIO);
+    }
+
     /* Unkeying is never refused and never moves the transmitter: a refused
      * unkey leaves the radio on the air, and claiming tx= here would undo a
      * split. */
@@ -565,6 +575,7 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     char cmd[64];
     const char *rmode = smartsdr_mode_name(mode);
+    uint64_t incarnation;
     int slicenum;
     int retval;
     ENTERFUNC;
@@ -572,6 +583,11 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     if (smartsdr_vfo_is_sub(vfo) == 1)
     {
         RETURNFUNC(smartsdr_set_split_mode(rig, vfo, mode, width));
+    }
+
+    if (priv->session_lost)
+    {
+        RETURNFUNC(-RIG_EIO);
     }
 
     if (rmode == NULL)
@@ -588,6 +604,7 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
         RETURNFUNC(-RIG_ENAVAIL);
     }
     slicenum = priv->slicenum;
+    incarnation = priv->slices[slicenum].incarnation;
     smartsdr_state_unlock(priv);
 
     snprintf(cmd, sizeof(cmd), "slice set %d mode=%s", slicenum, rmode);
@@ -600,6 +617,14 @@ int smartsdr_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     if (width != RIG_PASSBAND_NOCHANGE && width != RIG_PASSBAND_NORMAL)
     {
+        smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv) || priv->slicenum != slicenum
+                || priv->slices[slicenum].incarnation != incarnation || priv->session_lost)
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
+        smartsdr_state_unlock(priv);
         snprintf(cmd, sizeof(cmd), "filt %d 0 %ld", slicenum, (long)width);
         retval = smartsdr_transaction(rig, cmd);
 
@@ -655,8 +680,17 @@ int smartsdr_send_morse(RIG *rig, vfo_t vfo, const char *msg)
         RETURNFUNC(-RIG_ENOMEM);
     }
 
+    smartsdr_state_lock(priv);
+    int attached = priv->attached_handle != 0U;
+    smartsdr_state_unlock(priv);
+    if (priv->session_lost)
+    {
+        free(newmsg);
+        RETURNFUNC(-RIG_EIO);
+    }
+
     /* The station sends on its transmit slice, which can be the operator's. */
-    if (priv->attached_handle != 0U)
+    if (attached)
     {
         retval = smartsdr_tx_prepare(rig);
 

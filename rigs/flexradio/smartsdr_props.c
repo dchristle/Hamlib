@@ -479,6 +479,11 @@ int smartsdr_prop_set(RIG *rig, int idx, const char *value)
     int retval;
 
     smartsdr_state_lock(priv);
+    if (priv->session_lost)
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_EIO;
+    }
     if (idx >= 0 && idx < SMARTSDR_PROP_COUNT
             && smartsdr_props[idx].object == SMARTSDR_OBJ_SLICE
             && slice_not_ours(priv))

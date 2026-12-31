@@ -61,6 +61,10 @@ static void forget_slice(struct smartsdr_priv_data *priv, int slice)
     }
     if (priv->split_tx_slice == slice || priv->slicenum == slice)
     {
+        if (priv->attached_handle && priv->split_tx_slice >= 0)
+        {
+            priv->split_route_lost = 1;
+        }
         priv->split_tx_slice = -1;
     }
     if (priv->slicenum == slice)
@@ -140,6 +144,13 @@ void smartsdr_slice_info_absorb(struct smartsdr_priv_data *priv, int slicenum,
             || slicenum < 0 || slicenum >= SMARTSDR_MAX_SLICES)
     {
         return;
+    }
+
+    v = smartsdr_status_find(line, "index_letter");
+    if (priv->attached_handle && v && *v >= 'A' && *v <= 'H'
+            && priv->slices[slicenum].letter && priv->slices[slicenum].letter != *v)
+    {
+        forget_slice(priv, slicenum);
     }
 
     v = smartsdr_status_find(line, "client_handle");
@@ -336,6 +347,11 @@ int smartsdr_sub_slice(RIG *rig, int create)
     int slice;
 
     smartsdr_state_lock(priv);
+    if (priv->session_lost)
+    {
+        smartsdr_state_unlock(priv);
+        return -1;
+    }
     slice = smartsdr_effective_tx_slice(priv);
 
     if (slice == priv->slicenum)
@@ -408,17 +424,26 @@ pbwidth_t smartsdr_slice_width(const struct smartsdr_priv_data *priv)
 
 int smartsdr_own_split_slice(const struct smartsdr_priv_data *priv)
 {
-    if (priv->split_tx_slice >= 0
-            && priv->split_tx_slice < SMARTSDR_MAX_SLICES
-            && priv->split_tx_slice != priv->slicenum
-            && ((priv->attached_handle == 0U
-                 && priv->split_tx_slice == priv->split_slice_override)
-                || priv->slices[priv->split_tx_slice].in_use))
-    {
-        return priv->split_tx_slice;
-    }
+    int slice = priv->split_tx_slice;
 
-    return -1;
+    if (slice < 0 || slice >= SMARTSDR_MAX_SLICES || slice == priv->slicenum)
+    {
+        return -1;
+    }
+    if (priv->attached_handle)
+    {
+        if (priv->slices[slice].client_handle != priv->attached_handle
+                || (priv->split_slice_override >= 0
+                    && priv->slices[slice].letter != 'A' + priv->split_slice_override))
+        {
+            return -1;
+        }
+    }
+    else if (slice == priv->split_slice_override)
+    {
+        return slice;
+    }
+    return priv->slices[slice].in_use ? slice : -1;
 }
 
 
@@ -484,6 +509,11 @@ int smartsdr_main_slice_bound(const struct smartsdr_priv_data *priv)
 int smartsdr_ptt_slice(const struct smartsdr_priv_data *priv)
 {
     int split = smartsdr_own_split_slice(priv);
+
+    if (priv->split_route_lost)
+    {
+        return -1;
+    }
 
     if (split >= 0)
     {
@@ -624,6 +654,12 @@ static int remove_owned_slice(RIG *rig, int *owned)
 
     smartsdr_state_lock(priv);
     slice = *owned;
+    if (slice >= 0 && priv->attached_handle
+            && priv->slices[slice].client_handle != priv->attached_handle)
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
     smartsdr_state_unlock(priv);
     if (slice < 0)
     {
@@ -888,6 +924,7 @@ static int create_split_slice(RIG *rig, const struct split_settings *settings)
     {
         note_tx_slice(priv, created);
         priv->split_tx_slice = created;
+        priv->split_route_lost = 0;
         priv->selected_sub = -1;
     }
     else
@@ -1466,6 +1503,11 @@ int smartsdr_set_split_freq(RIG *rig, vfo_t vfo, freq_t tx_freq)
         RETURNFUNC(-RIG_EINVAL);
     }
     smartsdr_state_lock(priv);
+    if (priv->session_lost)
+    {
+        smartsdr_state_unlock(priv);
+        RETURNFUNC(-RIG_EIO);
+    }
     slice = smartsdr_effective_tx_slice(priv);
     if (slice < 0 || slice == priv->slicenum)
     {
@@ -1513,6 +1555,7 @@ static int set_split(RIG *rig, split_t split)
             }
             smartsdr_state_lock(priv);
             priv->split_tx_slice = -1;
+            priv->split_route_lost = 0;
             priv->selected_sub = -1;
             smartsdr_state_unlock(priv);
             return RIG_OK;
@@ -1545,6 +1588,7 @@ static int set_split(RIG *rig, split_t split)
     if (tx_slice >= 0 && tx_slice != priv->slicenum)
     {
         priv->split_tx_slice = tx_slice;
+        priv->split_route_lost = 0;
         smartsdr_state_unlock(priv);
         return RIG_OK;
     }
@@ -1592,7 +1636,7 @@ int smartsdr_set_vfo(RIG *rig, vfo_t vfo)
     {
         slice = main_slice;
     }
-    if (!smartsdr_main_slice_bound(priv) || slice < 0
+    if (priv->session_lost || !smartsdr_main_slice_bound(priv) || slice < 0
             || (is_sub && slice != smartsdr_effective_tx_slice(priv)))
     {
         smartsdr_state_unlock(priv);
@@ -1655,6 +1699,13 @@ static int configure_split_slice(RIG *rig, int slice, const struct split_setting
     uint64_t incarnation;
 
     smartsdr_state_lock(priv);
+    if (priv->attached_handle && (priv->slices[slice].client_handle != priv->attached_handle
+            || (slice != priv->split_created_slice
+                && priv->slices[slice].letter != 'A' + priv->split_slice_override)))
+    {
+        smartsdr_state_unlock(priv);
+        return -RIG_ENAVAIL;
+    }
     incarnation = priv->slices[slice].incarnation;
     smartsdr_state_unlock(priv);
 
@@ -1870,6 +1921,12 @@ int smartsdr_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
         }
 
         smartsdr_state_lock(priv);
+        if (!smartsdr_main_slice_bound(priv) || priv->slicenum != main_slice
+                || smartsdr_effective_tx_slice(priv) != slice || priv->session_lost)
+        {
+            smartsdr_state_unlock(priv);
+            RETURNFUNC(-RIG_ENAVAIL);
+        }
         priv->slices[slice].freq_hz = (double)mine;
         smartsdr_state_unlock(priv);
 

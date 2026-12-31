@@ -239,7 +239,8 @@ struct smartsdr_priv_data
     uint32_t local_handles[SMARTSDR_MAX_STATIONS]; /* clients streaming to this computer */
     uint32_t dax_handles[SMARTSDR_MAX_STATIONS]; /* clients with DAX audio here */
     uint32_t attached_handle;           /* station this rig works for, 0 = its own */
-    uint8_t was_attached;               /* a reconnect must find a station again */
+    char station_id[40];               /* GUI identity pinned until explicit reopen */
+    uint8_t split_route_lost;          /* do not silently key Main after losing Sub */
     uint8_t attached_keyed;             /* keyed a station that outlives this client */
     uint8_t station_dax;                /* DAX is the transmit source, as reported */
     uint8_t restore_station_dax;        /* what to put back, SMARTSDR_DAX_* */

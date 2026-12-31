@@ -397,7 +397,9 @@ int smartsdr_control_start(RIG *rig)
     memset(priv->slices, 0, sizeof(priv->slices));
     smartsdr_props_clear_slice(priv);
     priv->split_created_slice = -1;
-    priv->split_tx_slice = priv->split_slice_override;
+    priv->split_tx_slice = priv->session_lost && priv->station_id[0]
+                           ? -1 : priv->split_slice_override;
+    priv->split_route_lost = 0;
     priv->selected_sub = -1;
     priv->opened_slice = -1;
     priv->dax_tx_routed_slice = -1;
@@ -1306,7 +1308,7 @@ static int dax_runs_here(const struct smartsdr_priv_data *priv)
  * and sets connected to how many there are. */
 static int smartsdr_choose_station(struct smartsdr_priv_data *priv,
                                    struct smartsdr_station *chosen,
-                                   int *connected)
+                                   int *connected, const char *name)
 {
     char host[256] = "";
     const struct smartsdr_station *last = NULL;
@@ -1330,9 +1332,13 @@ static int smartsdr_choose_station(struct smartsdr_priv_data *priv,
         (*connected)++;
         last = s;
 
-        if (priv->station[0] != '\0')
+        if (priv->station_id[0])
         {
-            wanted = strcasecmp(s->name, priv->station) == 0;
+            wanted = strcmp(s->client_id, priv->station_id) == 0;
+        }
+        else if (name[0])
+        {
+            wanted = strcasecmp(s->name, name) == 0;
         }
         else
         {
@@ -1353,7 +1359,7 @@ static int smartsdr_choose_station(struct smartsdr_priv_data *priv,
 
     /* A client is listed before it has named its program, and could still turn
      * out to be another Hamlib. */
-    if (*connected == 1 && fits == 0 && priv->station[0] == '\0'
+    if (*connected == 1 && fits == 0 && !name[0] && !priv->station_id[0]
             && last->program[0] != '\0' && dax_runs_here(priv))
     {
         *chosen = *last;
@@ -1383,6 +1389,11 @@ static int smartsdr_attach_station(RIG *rig)
     struct smartsdr_station station;
     char cmd[80];
     int count, connected, rc;
+    char name[sizeof(priv->station)];
+
+    smartsdr_state_lock(priv);
+    memcpy(name, priv->station, sizeof(name));
+    smartsdr_state_unlock(priv);
 
     rc = smartsdr_transaction(rig, "sub client all");
 
@@ -1401,12 +1412,19 @@ static int smartsdr_attach_station(RIG *rig)
         return rc;
     }
 
-    count = smartsdr_choose_station(priv, &station, &connected);
+    count = smartsdr_choose_station(priv, &station, &connected, name);
 
-    if (count == 0 && priv->station[0] != '\0')
+    if (!count && priv->station_id[0])
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: waiting for the original SmartSDR station\n",
+                  __func__);
+        return -RIG_ENAVAIL;
+    }
+
+    if (count == 0 && name[0])
     {
         rig_debug(RIG_DEBUG_ERR, "%s: station %s is not connected to the radio\n",
-                  __func__, priv->station);
+                  __func__, name);
         return -RIG_ENAVAIL;
     }
 
@@ -1426,7 +1444,7 @@ static int smartsdr_attach_station(RIG *rig)
         /* A slice A-H model means a slice in SmartSDR. As a station of its own
          * it would open another slice A, and stay on that one when SmartSDR
          * came back. */
-        if (priv->was_attached || smartsdr_model_names_slice(rig))
+        if (smartsdr_model_names_slice(rig))
         {
             rig_debug(RIG_DEBUG_ERR, "%s: SmartSDR is not connected\n", __func__);
             return -RIG_ENAVAIL;
@@ -1454,7 +1472,7 @@ static int smartsdr_attach_station(RIG *rig)
     smartsdr_state_lock(priv);
     priv->attached_handle = station.handle;
     priv->attached_tx_stream = 0;
-    priv->was_attached = 1;
+    memcpy(priv->station_id, station.client_id, sizeof(priv->station_id));
     smartsdr_state_unlock(priv);
     rig_debug(RIG_DEBUG_VERBOSE, "%s: working for %s at station %s\n", __func__,
               station.program, station.name);
@@ -1486,7 +1504,7 @@ int smartsdr_register_session(RIG *rig)
     const struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
     size_t i = 0;
 
-    if (!priv->own_slice)
+    if (!priv->own_slice && (!priv->session_lost || priv->station_id[0]))
     {
         int attached = smartsdr_attach_station(rig);
 

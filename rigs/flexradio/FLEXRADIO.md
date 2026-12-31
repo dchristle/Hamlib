@@ -561,6 +561,12 @@ retrying with a backoff that doubles from 1 s and holds at 30 s:
 rigctl -m 23005 -r 192.168.0.252:4992 -C auto_reconnect=1
 ```
 
+Automatic reconnect keeps the original station's client ID, even if another
+station now qualifies for automatic selection. If that station is absent,
+Hamlib keeps retrying. Close and reopen the rig to select a different station.
+A general SmartSDR rig opened as an independent station stays independent on
+reconnect.
+
 **Streams are not restored.** Their stream IDs died with the session and the
 radio has no memory of them, so an application must reopen any stream it had
 open — which is exactly why they are failed rather than silently stalled.
