@@ -92,7 +92,8 @@
         RIG_SPECTRUM_MODE_CENTER,
         RIG_SPECTRUM_MODE_NONE,
     },
-    .vfo_ops =     RIG_OP_TOGGLE | RIG_OP_CPY,
+    /* TUNE is withdrawn at open from a radio without a tuner. */
+    .vfo_ops =     RIG_OP_TOGGLE | RIG_OP_CPY | RIG_OP_TUNE,
     .transceive =     RIG_TRN_OFF,
     .attenuator =     { RIG_DBLST_END, },
     .preamp =      { RIG_DBLST_END, },

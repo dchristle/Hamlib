@@ -56,7 +56,7 @@ static int smartsdr_cleanup(RIG *rig);
 /* RIG_FUNC_TUNER means the antenna tuner. SmartSDR's "transmit set tune" is
  * the tune carrier, so mapping the two put the radio on the air; the ATU is a
  * separate object whose enable is read-only. Not advertised rather than
- * advertised wrongly. */
+ * advertised wrongly. RIG_OP_TUNE starts an ATU cycle. */
 #define SMARTSDR_LEVEL (RIG_LEVEL_AF|RIG_LEVEL_RF|RIG_LEVEL_SQL|RIG_LEVEL_AGC|\
                         RIG_LEVEL_NR|RIG_LEVEL_NB|RIG_LEVEL_APF|\
                         RIG_LEVEL_BALANCE|RIG_LEVEL_RFPOWER|\

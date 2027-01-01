@@ -120,6 +120,7 @@ connects.
 | `iq_center` | Hz, 0–3e11 | 0 | RF centre in Hz to hold the IQ panadapter at regardless of slice tuning. `0` centres on the slice at IQ stream open and follows when the slice leaves the usable span. Applies immediately to an open IQ stream and persists across stream reopen or reconnect. Not used when working for a running SmartSDR. |
 | `pan_iq` | 0/1 | 1 | When working for a running SmartSDR, an IQ stream carries the slice's own panadapter on the DAX IQ channel chosen for it in SmartSDR, and changes neither. `0` refuses IQ streams there. |
 | `station_in_use` | name | *(empty)* | Read only. The station whose slices this rig uses now; `Hamlib` when it is a station of its own, empty while it is not open. |
+| `atu_status` | text | *(empty)* | Read only. How the last tuner cycle started with `RIG_OP_TUNE` ended: `TUNE_IN_PROGRESS`, then the radio's word, such as `TUNE_SUCCESSFUL` or `TUNE_FAIL`. Empty when none was started. |
 | `tx_audio_source` | MIC/ACC/PC/DAX | MIC | What the radio modulates from, spelled as the radio names its own inputs. The radio holds the input selection and the DAX flag separately and they can contradict each other, so both are written together. Opening a transmit stream selects `DAX` for as long as it is open, because streamed audio is discarded otherwise. |
 
 ```sh
@@ -165,7 +166,7 @@ Levels map onto the radio's slice and transmit objects:
 | `MONITOR_GAIN` | `mon_gain_cw` in CW, `mon_gain_sb` otherwise |
 
 Functions: `MUTE`, `SQL`, `NR`, `NB`, `ANL` (wideband blanker), `ANF`, `APF`,
-`LOCK`, `RIT`, `XIT`, `DIVERSITY`, `VOX`, `COMP`, `FBKIN`, `MON`, `TUNER`.
+`LOCK`, `RIT`, `XIT`, `DIVERSITY`, `VOX`, `COMP`, `FBKIN`, `MON`.
 
 Antennas map `RIG_ANT_1..6` to `ANT1`, `ANT2`, `RX_A`, `XVTA`, `RX_B`, `XVTB`.
 Use `rig_set_ant` with `RIG_VFO_RX`, `RIG_VFO_CURR`, or `RIG_VFO_MAIN` to set
@@ -215,6 +216,7 @@ aliases.**
 | `set_split_freq` / `set_split_mode` | tune / set the transmit slice |
 | `RIG_OP_CPY` | copy this slice's frequency to the transmit slice |
 | `RIG_OP_TOGGLE` | exchange the two slices' frequencies |
+| `RIG_OP_TUNE` | `atu start` on the transmit slice; the radio transmits. Offered only when `info` reports `atu_present=1` |
 
 When Hamlib is a station of its own and uses another station's receiver, the slice
 assigned to Hamlib at login is independent. Both can report `tx=1` and
@@ -240,7 +242,7 @@ it disappears or split is disabled.
 **When working for a running SmartSDR,** the split slice is made in its station.
 A split the operator already has there is not reused unless `split_slice` names
 it. Split off removes the slice Hamlib made and leaves `tx=1` where it is: the
-operator may have put it on another slice. Keying, or sending Morse, moves it when
+operator may have put it on another slice. Keying, starting the tuner or sending Morse moves it when
 it has to. Transmitting from SmartSDR itself on the slice this rig transmits on
 reads as PTT on, and PTT off from the application ends that transmission too.
 DAX routing is left to SmartSDR.

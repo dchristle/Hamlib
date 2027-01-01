@@ -580,6 +580,70 @@ int smartsdr_set_ptt(RIG *rig, vfo_t vfo, ptt_t ptt)
     return rc;
 }
 
+static int atu_start_locked(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
+    struct smartsdr_key_target target;
+    int retval;
+
+    if (priv->session_lost)
+    {
+        return -RIG_EIO;
+    }
+
+    retval = prepare_tx(rig, &target);
+
+    if (retval == RIG_OK)
+    {
+        smartsdr_state_lock(priv);
+        retval = tx_prepare_recheck_locked(priv, target.generation, target.slice,
+                                           target.incarnation);
+        smartsdr_state_unlock(priv);
+    }
+
+    if (retval != RIG_OK)
+    {
+        return retval;
+    }
+
+    /* Without the subscription the tuner still works, but its result stays
+     * unknown. */
+    if (smartsdr_transaction(rig, "sub atu all") != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_WARN, "%s: no tuner status\n", __func__);
+    }
+
+    smartsdr_state_lock(priv);
+    priv->atu_ran = 0;
+    SNPRINTF(priv->atu_status, sizeof(priv->atu_status), "TUNE_IN_PROGRESS");
+    smartsdr_state_unlock(priv);
+
+    retval = smartsdr_transaction(rig, "atu start");
+
+    if (retval != RIG_OK)
+    {
+        smartsdr_state_lock(priv);
+        priv->atu_status[0] = '\0';
+        smartsdr_state_unlock(priv);
+    }
+
+    return retval;
+}
+
+/* Start an antenna tuner cycle. The radio transmits a carrier on its transmit
+ * slice, so that is prepared as for keying. Its answer says only whether the
+ * cycle started; how it ends is read with the atu_status token. */
+int smartsdr_atu_start(RIG *rig)
+{
+    struct smartsdr_priv_data *priv = STATE(rig)->priv;
+    int rc;
+
+    pthread_mutex_lock(&priv->stream_session_mutex);
+    rc = atu_start_locked(rig);
+    pthread_mutex_unlock(&priv->stream_session_mutex);
+    return rc;
+}
+
 int smartsdr_get_ptt(RIG *rig, vfo_t vfo, ptt_t *ptt)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
@@ -788,7 +852,10 @@ int smartsdr_stop_morse(RIG *rig, vfo_t vfo)
 void smartsdr_query_info(RIG *rig)
 {
     struct smartsdr_priv_data *priv = (struct smartsdr_priv_data *)STATE(rig)->priv;
-    char resp[SMARTSDR_RESP_LEN];
+    /* The info reply carries the operator's station names ahead of some of the
+     * fields, so it can outgrow the usual reply buffer. */
+    char resp[1024];
+    int atu_present = 0;
     char model[64] = "";
     char serial[64] = "";
     char fw[64] = "";
@@ -809,6 +876,17 @@ void smartsdr_query_info(RIG *rig)
         {
             sscanf(p + 16, "%63[^\"]", serial);
         }
+
+        atu_present = strstr(resp, ",atu_present=1") != NULL;
+    }
+
+    /* The tuner is an option on some models. Start from the capabilities each
+     * time: a later open may find a different radio. */
+    STATE(rig)->vfo_ops = rig->caps->vfo_ops;
+
+    if (!atu_present)
+    {
+        STATE(rig)->vfo_ops &= ~RIG_OP_TUNE;
     }
 
     if (smartsdr_transaction_resp(rig, "version", resp, sizeof(resp)) == RIG_OK)

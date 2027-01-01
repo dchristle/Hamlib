@@ -2848,6 +2848,168 @@ static void test_attached_iq_never_uses_another_stations_panadapter(void)
 }
 
 
+/* The operator's station names come before the tuner in this reply. */
+#define TUNER_INFO "model=\"FLEX-8600\",name=\"" \
+    "a long name, a long name, a long name, a long name, a long name, a long name, " \
+    "a long name, a long name, a long name, a long name, a long name, a long name, " \
+    "a long name, a long name, a long name, a long name, a long name, a long name, " \
+    "a long name, a long name, a long name, a long name, a long name, a long name\"" \
+    ",atu_present=1,num_tx=1"
+
+/* A radio with an antenna tuner and the given slice. */
+static RIG *open_with_tuner(struct smartsdr_mock *m, const char *slice)
+{
+    smartsdr_mock_start(m);
+    TEST_ASSERT(m->started);
+    strcpy(m->slice_status, slice);
+    smartsdr_mock_reply(m, "info", TUNER_INFO);
+    return open_on_mock(m);
+}
+
+
+static int atu_status_becomes(RIG *rig, const char *expected)
+{
+    char status[64] = "";
+    int waited;
+
+    for (waited = 0; waited < 1000; waited += 10)
+    {
+        rig_get_conf2(rig, rig_token_lookup(rig, "atu_status"), status,
+                      sizeof(status));
+
+        if (strcmp(status, expected) == 0)
+        {
+            return 1;
+        }
+
+        usleep(10 * 1000);
+    }
+
+    TEST_MSG("atu_status is \"%s\", expected \"%s\"", status, expected);
+    return 0;
+}
+
+
+#define TUNER_SLICE "slice 0 in_use=1 RF_frequency=14.100000 index_letter=A " \
+                    "mode=USB active=1 client_handle=0x"
+
+static void test_tuner_start_and_result(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_tuner(&m, TUNER_SLICE SMARTSDR_MOCK_HANDLE " tx=0");
+
+    TEST_CHECK(atu_status_becomes(rig, ""));
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TUNE) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "slice set 0 tx=1", "atu start"));
+    TEST_CHECK(smartsdr_mock_saw_before(&m, "sub atu all", "atu start"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "xmit"));
+    TEST_CHECK(atu_status_becomes(rig, "TUNE_IN_PROGRESS"));
+
+    /* A subscription first repeats how the cycle before this one ended. */
+    smartsdr_mock_push_status(&m, "atu status=TUNE_FAIL atu_enabled=0");
+    smartsdr_mock_push_status(&m, "atu status=TUNE_IN_PROGRESS atu_enabled=1");
+    smartsdr_mock_push_status(&m, "atu status=TUNE_SUCCESSFUL atu_enabled=1");
+    TEST_CHECK(atu_status_becomes(rig, "TUNE_SUCCESSFUL"));
+
+    /* A new connection knows nothing of it. */
+    TEST_ASSERT(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(atu_status_becomes(rig, ""));
+
+    /* Refused: no result may be expected. */
+    smartsdr_mock_fail(&m, "atu start", "50000043");
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TUNE) == -RIG_ERJCTED);
+    TEST_CHECK(atu_status_becomes(rig, ""));
+
+    close_on_mock(rig, &m);
+}
+
+
+static void test_tuner_start_stays_off_another_stations_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_tuner(&m, TUNER_SLICE SMARTSDR_MOCK_HANDLE " tx=1");
+    int waited, gone = 0;
+
+    smartsdr_mock_push_status(&m, "slice 0 client_handle=0xDEADBEEF");
+
+    for (waited = 0; waited < 1000 && !gone; waited += 10)
+    {
+        usleep(10 * 1000);
+        smartsdr_state_lock(priv_of(rig));
+        gone = priv_of(rig)->slices[0].client_handle == 0xDEADBEEFU;
+        smartsdr_state_unlock(priv_of(rig));
+    }
+
+    TEST_ASSERT(gone);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TUNE) != RIG_OK);
+    TEST_CHECK(!smartsdr_mock_saw(&m, "atu start"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set"));
+    close_on_mock(rig, &m);
+}
+
+
+static void test_tuner_start_leaves_smartsdr_settings(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    start_station(&m);
+    smartsdr_mock_reply(&m, "info", TUNER_INFO);
+    rig = open_attached(&m);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TUNE) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "atu start"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "dax audio set"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "transmit set"));
+    close_on_mock(rig, &m);
+}
+
+
+static void test_tuner_start_uses_the_split_transmit_slice(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig = open_with_tuner(&m, TUNER_SLICE SMARTSDR_MOCK_HANDLE " tx=1");
+
+    smartsdr_mock_reply(&m, "slice create", "1");
+    TEST_ASSERT(rig_set_split_vfo(rig, RIG_VFO_CURR, RIG_SPLIT_ON,
+                                  RIG_VFO_SUB) == RIG_OK);
+    smartsdr_mock_forget(&m);
+    TEST_CHECK(rig_vfo_op(rig, RIG_VFO_CURR, RIG_OP_TUNE) == RIG_OK);
+    TEST_CHECK(smartsdr_mock_saw(&m, "atu start"));
+    TEST_CHECK(!smartsdr_mock_saw(&m, "slice set 0 tx=1"));
+    close_on_mock(rig, &m);
+}
+
+
+static int offers_tuner(RIG *rig)
+{
+    struct rig_state *rs = (struct rig_state *)rig_data_pointer(rig, RIG_PTRX_STATE);
+    return (rs->vfo_ops & RIG_OP_TUNE) != 0;
+}
+
+
+static void test_no_tuner_no_start(void)
+{
+    struct smartsdr_mock m;
+    RIG *rig;
+
+    smartsdr_mock_start(&m);
+    TEST_ASSERT(m.started);
+    rig = open_on_mock(&m);              /* its info reply names no tuner */
+    TEST_CHECK(!offers_tuner(rig));
+
+    /* The next open may find another radio. */
+    TEST_ASSERT(rig_close(rig) == RIG_OK);
+    smartsdr_mock_reply(&m, "info", TUNER_INFO);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_CHECK(offers_tuner(rig));
+    close_on_mock(rig, &m);
+}
+
+
 TEST_LIST =
 {
     { "attached_reconnect_preserves_identity", test_attached_reconnect_preserves_identity },
@@ -2858,6 +3020,11 @@ TEST_LIST =
     { "attached_iq_notices_a_change_while_opening", test_attached_iq_notices_a_change_while_opening },
     { "attached_iq_uses_the_panadapter_of_the_reopened_slice", test_attached_iq_uses_the_panadapter_of_the_reopened_slice },
     { "attached_iq_needs_a_channel_chosen_in_smartsdr", test_attached_iq_needs_a_channel_chosen_in_smartsdr },
+    { "tuner_start_and_result", test_tuner_start_and_result },
+    { "tuner_start_stays_off_another_stations_slice", test_tuner_start_stays_off_another_stations_slice },
+    { "tuner_start_leaves_smartsdr_settings", test_tuner_start_leaves_smartsdr_settings },
+    { "tuner_start_uses_the_split_transmit_slice", test_tuner_start_uses_the_split_transmit_slice },
+    { "no_tuner_no_start", test_no_tuner_no_start },
     { "station_choice", test_station_choice },
     { "station_elsewhere_reopened", test_station_elsewhere_reopened },
     { "attached_split_off_leaves_the_transmitter", test_attached_split_off_leaves_the_transmitter },
