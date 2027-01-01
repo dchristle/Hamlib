@@ -149,6 +149,14 @@ const struct confparams smartsdr_config_params[] =
         "is not open.",
         "", RIG_CONF_STRING, {}
     },
+    {
+        TOK_ATU_STATUS, "atu_status", "Antenna tuner result",
+        "Read only. The last tuner cycle started with RIG_OP_TUNE: "
+        "TUNE_IN_PROGRESS until the radio reports how it ended, then the "
+        "radio's own word for it, such as TUNE_SUCCESSFUL or TUNE_FAIL. "
+        "Empty when none was started.",
+        "", RIG_CONF_STRING, {}
+    },
     { RIG_CONF_END, NULL, }
 };
 
@@ -481,6 +489,12 @@ int smartsdr_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         SNPRINTF(val, val_len, "%.0f", hz);
         return RIG_OK;
     }
+
+    case TOK_ATU_STATUS:
+        smartsdr_state_lock(priv);
+        SNPRINTF(val, val_len, "%s", priv->atu_status);
+        smartsdr_state_unlock(priv);
+        return RIG_OK;
 
     case TOK_TX_AUDIO_SOURCE:
         SNPRINTF(val, val_len, "%s",

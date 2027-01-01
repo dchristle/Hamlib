@@ -307,6 +307,8 @@ struct smartsdr_priv_data
      * to UTC; a TCXO makes them stable but leaves the epoch arbitrary. */
     uint8_t gpsdo_present;
     uint8_t tcxo_present;
+    char atu_status[32];                /* the last cycle this rig started */
+    int atu_ran;                        /* the radio has reported it running */
     int split_slice_override;           /* config: letter, 0 = A, -1 = tx=1 slice */
     char info[160];                     /* model, serial and firmware, for get_info */
     double pan_center_hz;               /* DAX-IQ is referenced to this, not the slice */
@@ -438,6 +440,7 @@ struct smartsdr_priv_data
 #define TOK_STATION          TOKEN_BACKEND(12)
 #define TOK_PAN_IQ           TOKEN_BACKEND(13)
 #define TOK_STATION_IN_USE   TOKEN_BACKEND(14)
+#define TOK_ATU_STATUS       TOKEN_BACKEND(15)
 
 /* What this client calls itself when it is a station of its own. */
 #define SMARTSDR_OWN_STATION "Hamlib"

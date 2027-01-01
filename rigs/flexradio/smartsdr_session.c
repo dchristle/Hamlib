@@ -409,6 +409,7 @@ int smartsdr_control_start(RIG *rig)
     priv->interlock_tx_client_handle = 0U;
     priv->interlock_tx_client_handle_seen = 0;
     priv->tx_status_seen = 0;
+    priv->atu_status[0] = '\0';
     priv->own_slice_bound = 0;
     priv->client_handle = 0;
     memset(priv->stations, 0, sizeof(priv->stations));
@@ -1851,6 +1852,32 @@ static void smartsdr_absorb_meter_status(struct smartsdr_priv_data *priv,
 }
 
 
+/* A subscription first repeats how the last cycle ended, so a result counts
+ * only after the cycle started here has been seen to run. */
+static void smartsdr_absorb_atu_status(struct smartsdr_priv_data *priv,
+                                       const char *s)
+{
+    const char *p = strstr(s, "|atu ");
+    char status[sizeof(priv->atu_status)];
+
+    if (p == NULL || (p = strstr(p, " status=")) == NULL
+            || sscanf(p + 8, "%31[A-Z_]", status) != 1
+            || strcmp(priv->atu_status, "TUNE_IN_PROGRESS") != 0)
+    {
+        return;
+    }
+
+    if (strcmp(status, "TUNE_IN_PROGRESS") == 0)
+    {
+        priv->atu_ran = 1;
+    }
+    else if (priv->atu_ran)
+    {
+        SNPRINTF(priv->atu_status, sizeof(priv->atu_status), "%s", status);
+    }
+}
+
+
 /* Apply one status line to the model. The control thread is the only caller,
  * and it holds the state lock for exactly this: one line in, then out again,
  * so a reader never waits for more than a line's worth of parsing. The
@@ -1958,6 +1985,8 @@ static int smartsdr_parse_S(RIG *rig, char *s)
             priv->interlock_tx_client_handle_seen = 0;
         }
     }
+
+    smartsdr_absorb_atu_status(priv, s);
 
     slicep = strstr(s, "|slice ");
 

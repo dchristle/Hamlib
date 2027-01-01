@@ -1965,6 +1965,12 @@ int smartsdr_vfo_op(RIG *rig, vfo_t vfo, vfo_op_t op)
 
     ENTERFUNC;
 
+    /* Before the transmit slice of a split is looked up: tuning needs none. */
+    if (op == RIG_OP_TUNE)
+    {
+        RETURNFUNC(smartsdr_atu_start(rig));
+    }
+
     slice = smartsdr_sub_slice(rig, op == RIG_OP_CPY);
 
     if (slice < 0)
